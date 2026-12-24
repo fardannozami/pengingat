@@ -1,0 +1,44 @@
+{{define "content"}}
+<header class="hero">
+  <div class="hero-in">
+    <div class="pitch">
+      <p class="brand">Pengingat</p>
+      <h1>SIM, pajak, listrik, oli. Semuanya punya tanggal.</h1>
+      <p class="lead">Ketik sekali di Telegram, lalu diingatkan sebelum jatuh tempo. Mingguan, bulanan, tahunan, atau lima tahun sekali.</p>
+      <a class="btn" href="{{.Bot}}">Buka di Telegram</a>
+    </div>
+    <div class="cal">
+      <button type="button" id="cal" class="stack" aria-label="Sobek lembar kalender contoh">
+        <span class="sheet"><span class="month">Januari 2027</span><span class="date">20</span><span class="day">Rabu</span><span class="what">Bayar listrik</span><span class="rep">tiap bulan</span></span>
+        <span class="sheet sun"><span class="month">Februari 2027</span><span class="date">14</span><span class="day">Minggu</span><span class="what">Nikahan Rina</span><span class="rep">pukul 11.00</span></span>
+        <span class="sheet"><span class="month">Maret 2027</span><span class="date">12</span><span class="day">Jumat</span><span class="what">Perpanjang SIM</span><span class="rep">tiap 5 tahun</span></span>
+        <span class="sheet"><span class="month">April 2027</span><span class="date">3</span><span class="day">Sabtu</span><span class="what">Cek KM Beat</span><span class="rep">tiap bulan</span></span>
+      </button>
+      <p class="hint">Contoh. Klik untuk menyobek.</p>
+    </div>
+  </div>
+</header>
+<main class="body">
+  <section>
+    <h2>Ketik seperti biasa</h2>
+    <p class="intro">Bot membaca kalimatnya, menunjukkan hasilnya, dan baru menyimpan setelah Anda setuju.</p>
+    <dl class="pairs">
+      <div><dt>SIM habis 12 Maret 2027, ingatkan tiap 5 tahun</dt><dd>Diingatkan 30 hari, 7 hari, dan 1 hari sebelumnya, lalu lagi pada 2032.</dd></div>
+      <div><dt>bayar listrik tiap tanggal 20</dt><dd>Diingatkan 3 hari sebelumnya dan pada tanggal 20, setiap bulan.</dd></div>
+      <div><dt>besok jam 10 ketemu dokter gigi</dt><dd>Diingatkan sehari dan satu jam sebelumnya.</dd></div>
+      <div><dt>Beat ganti oli di KM 12000, tiap 2000 km</dt><dd>Sebulan sekali ditanya KM-nya, lalu dihitung sisa jarak dan perkiraan tanggalnya.</dd></div>
+    </dl>
+  </section>
+  <section>
+    <h2>Email dan kalender</h2>
+    <p>Teruskan email tagihan atau tiket ke alamat pribadi Anda dari bot. Kalau ada tanggal penting, bot bertanya dulu apakah mau disimpan.</p>
+    <p>Hubungkan Google Calendar dan pengingatnya muncul di kalender terpisah bernama Pengingat. Bot tidak bisa membuka inbox atau kalender Anda yang lain.</p>
+  </section>
+  <section>
+    <h2>Pakai API key sendiri</h2>
+    <p>Untuk membaca kalimat bebas, bot memakai API key Gemini atau Groq milik Anda. Keduanya punya paket gratis. Tanpa key, pengingat tetap bisa ditambah dengan format singkat.</p>
+  </section>
+  <footer><a href="/privasi">Privasi</a><a href="https://github.com/fardannozami/pengingat">Kode sumber</a></footer>
+</main>
+<script src="/static/cal.js" defer></script>
+{{end}}

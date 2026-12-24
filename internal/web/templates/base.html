@@ -1,0 +1,15 @@
+{{define "base"}}<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{with .Title}}{{.}} | {{end}}Pengingat</title>
+<meta name="description" content="Bot Telegram yang mengingatkan SIM, pajak, listrik, janji, dan ganti oli.">
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="preload" href="/static/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+{{template "content" .}}
+</body>
+</html>{{end}}
