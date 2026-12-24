@@ -86,6 +86,33 @@ func (r Rule) Next(leads []int, doneThrough, after time.Time) (notify, due time.
 	}
 }
 
+// Last mengembalikan kejadian terakhir yang sudah jatuh tempo pada `now`.
+func (r Rule) Last(now time.Time) (last time.Time, ok bool) {
+	if r.Every < 1 || !r.Freq.Valid() {
+		return
+	}
+	for n := 0; ; n++ {
+		d, exists := r.At(n)
+		if !exists || d.After(now) {
+			return
+		}
+		last, ok = d, true
+	}
+}
+
+// FitLeads membuang jarak yang tidak lebih pendek dari periodenya, karena
+// waktunya bertabrakan dengan notifikasi kejadian sebelumnya.
+func FitLeads(leads []int, f Freq, every int) []int {
+	period := map[Freq]int{Daily: 1, Weekly: 7, Monthly: 28, Yearly: 365}[f] * every * day
+	out := []int{}
+	for _, l := range leads {
+		if l >= 0 && l <= 365*day && (period == 0 || l < period) && !slices.Contains(out, l) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
 // DefaultLeads memberi jarak pengingat yang wajar bila pengguna tidak menyebutnya.
 func DefaultLeads(f Freq, allDay bool) []int {
 	switch f {

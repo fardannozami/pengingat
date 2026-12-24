@@ -123,11 +123,8 @@ func describe(it ai.Item) string {
 		when += " pukul " + strings.Replace(it.Time, ":", ".", 1)
 	}
 	leads := schedule.DefaultLeads(it.Freq, it.Time == "")
-	if len(it.LeadDays) > 0 {
-		leads = nil
-		for _, d := range it.LeadDays {
-			leads = append(leads, d*1440)
-		}
+	if len(it.Leads) > 0 {
+		leads = it.Leads
 	}
 	s := fmt.Sprintf("<b>%s</b>\n%s, %s\nDiingatkan: %s", esc(it.Title), when, schedule.Rule{Freq: it.Freq, Every: it.Every}.Label(), leadLabel(leads))
 	if it.Notes != "" {

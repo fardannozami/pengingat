@@ -274,16 +274,16 @@ func saveReminder(ctx context.Context, tx pgx.Tx, u User, it ai.Item, now time.T
 	if r.Anchor, err = time.ParseInLocation("2006-01-02 15:04", it.Date+" "+clock, u.Loc()); err != nil {
 		return r, err
 	}
-	for _, d := range it.LeadDays {
-		r.Leads = append(r.Leads, d*24*60)
-	}
+	r.Leads = it.Leads
 	if len(r.Leads) == 0 {
-		r.Leads = schedule.DefaultLeads(r.Freq, r.AllDay)
+		r.Leads = append([]int{}, schedule.DefaultLeads(r.Freq, r.AllDay)...)
 	}
-	if r.Leads == nil {
-		r.Leads = []int{}
+	r.reschedule(now)
+	// Seharian dan jatuh hari ini, tetapi sudah lewat pukul 08.00: ingatkan sekarang.
+	if d, ok := r.Rule().Last(now); ok && r.AllDay && d.Format(time.DateOnly) == now.In(d.Location()).Format(time.DateOnly) {
+		r.Due, r.Notify = &d, &now
 	}
-	if r.reschedule(now); r.Notify == nil {
+	if r.Notify == nil {
 		return r, ErrPast
 	}
 	var n int
@@ -333,8 +333,13 @@ func (s *Store) Complete(ctx context.Context, userID, id int64, due, now time.Ti
 		if due.After(r.DoneThrough) {
 			r.DoneThrough = due
 		}
-		r.SnoozeDue, r.SnoozeUntil = nil, nil
-		r.reschedule(now)
+		// Tombol dari pesan lama tidak boleh menghapus tundaan atau notifikasi kejadian yang lebih baru.
+		if r.SnoozeDue != nil && !r.SnoozeDue.After(due) {
+			r.SnoozeDue, r.SnoozeUntil = nil, nil
+		}
+		if r.Due != nil && !r.Due.After(r.DoneThrough) {
+			r.reschedule(now)
+		}
 		return saveSchedule(ctx, tx, &r)
 	})
 	return
@@ -373,6 +378,8 @@ func (s *Store) NotifyOne(ctx context.Context, now time.Time, send func(User, Re
 		due := r.Due
 		if snoozed {
 			due = r.SnoozeDue
+		} else if d, ok := r.Rule().Last(now); ok && d.After(*due) {
+			due = &d // server sempat mati: kabarkan kejadian yang terbaru saja
 		}
 		if e := send(u, r, *due); e != nil {
 			col := "next_notify"
