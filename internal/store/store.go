@@ -1,0 +1,600 @@
+// Package store menyimpan data di PostgreSQL.
+package store
+
+import (
+	"context"
+	_ "embed"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/fardannozami/pengingat/internal/ai"
+	"github.com/fardannozami/pengingat/internal/schedule"
+	"github.com/fardannozami/pengingat/internal/secret"
+)
+
+//go:embed schema.sql
+var schema string
+
+var (
+	ErrNotFound = errors.New("tidak ditemukan")
+	ErrLimit    = errors.New("batas tercapai")
+	ErrPast     = errors.New("waktunya sudah lewat")
+)
+
+// Batas per pengguna supaya satu akun tidak bisa memenuhi database.
+const (
+	maxReminders    = 500
+	maxVehicles     = 20
+	maxEmailsPerDay = 50
+)
+
+type Store struct{ db *pgxpool.Pool }
+
+func Open(ctx context.Context, url string) (*Store, error) {
+	db, err := pgxpool.New(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	// Kunci advisory mencegah dua instance menjalankan skema bersamaan.
+	err = pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(72160925)`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, schema)
+		return err
+	})
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Store{db}, nil
+}
+
+func (s *Store) Close()                         { s.db.Close() }
+func (s *Store) Ping(ctx context.Context) error { return s.db.Ping(ctx) }
+
+func notFound(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
+// must memetakan UPDATE yang tidak mengenai baris apa pun menjadi ErrNotFound.
+func (s *Store) must(ctx context.Context, q string, args ...any) error {
+	t, err := s.db.Exec(ctx, q, args...)
+	if err == nil && t.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+// ---- Pengguna ----
+
+type User struct {
+	ID, TelegramID   int64
+	Name, TZ         string
+	AIProvider       string
+	AIKey            []byte
+	EmailToken       string
+	GoogleToken      []byte
+	GoogleCalendarID string
+}
+
+func (u User) Loc() *time.Location { return loadLoc(u.TZ) }
+
+func loadLoc(tz string) *time.Location {
+	l, err := time.LoadLocation(tz)
+	if err != nil {
+		return time.UTC
+	}
+	return l
+}
+
+const userCols = `u.id, u.telegram_id, u.name, u.tz, u.ai_provider, u.ai_key, u.email_token, u.google_token, u.google_calendar_id`
+
+func scanUser(r pgx.Row) (u User, err error) {
+	err = notFound(r.Scan(&u.ID, &u.TelegramID, &u.Name, &u.TZ, &u.AIProvider, &u.AIKey, &u.EmailToken, &u.GoogleToken, &u.GoogleCalendarID))
+	return
+}
+
+func (s *Store) EnsureUser(ctx context.Context, telegramID int64, name string) (User, error) {
+	return scanUser(s.db.QueryRow(ctx, `INSERT INTO users AS u (telegram_id, name, email_token) VALUES ($1,$2,$3)
+		ON CONFLICT (telegram_id) DO UPDATE SET name = excluded.name, blocked = false RETURNING `+userCols, telegramID, name, secret.Token(10)))
+}
+
+func (s *Store) User(ctx context.Context, id int64) (User, error) {
+	return scanUser(s.db.QueryRow(ctx, `SELECT `+userCols+` FROM users u WHERE id=$1`, id))
+}
+
+func (s *Store) UserByEmailToken(ctx context.Context, token string) (User, error) {
+	return scanUser(s.db.QueryRow(ctx, `SELECT `+userCols+` FROM users u WHERE email_token=$1 AND NOT blocked`, token))
+}
+
+func (s *Store) SetTZ(ctx context.Context, id int64, tz string) error {
+	return s.must(ctx, `UPDATE users SET tz=$2 WHERE id=$1`, id, tz)
+}
+
+func (s *Store) SetAI(ctx context.Context, id int64, provider string, key []byte) error {
+	return s.must(ctx, `UPDATE users SET ai_provider=$2, ai_key=$3 WHERE id=$1`, id, provider, key)
+}
+
+func (s *Store) RotateEmail(ctx context.Context, id int64) (string, error) {
+	t := secret.Token(10)
+	return t, s.must(ctx, `UPDATE users SET email_token=$2 WHERE id=$1`, id, t)
+}
+
+func (s *Store) SetBlocked(ctx context.Context, id int64) error {
+	return s.must(ctx, `UPDATE users SET blocked=true WHERE id=$1`, id)
+}
+
+func (s *Store) DeleteUser(ctx context.Context, id int64) error {
+	return s.must(ctx, `DELETE FROM users WHERE id=$1`, id)
+}
+
+// SetGoogle menyimpan token. Pengingat hanya disinkronkan ulang bila kalendernya baru.
+func (s *Store) SetGoogle(ctx context.Context, id int64, token []byte, calendarID string) error {
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		var old string
+		if err := tx.QueryRow(ctx, `SELECT google_calendar_id FROM users WHERE id=$1 FOR UPDATE`, id).Scan(&old); err != nil {
+			return notFound(err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE users SET google_token=$2, google_calendar_id=$3 WHERE id=$1`, id, token, calendarID); err != nil {
+			return err
+		}
+		if old == calendarID {
+			return nil
+		}
+		_, err := tx.Exec(ctx, `UPDATE reminders SET cal_synced=(status='deleted'), cal_after=now() WHERE user_id=$1`, id)
+		return err
+	})
+}
+
+// ClearGoogle memutus koneksi; id kalender disimpan agar bisa dipakai lagi.
+func (s *Store) ClearGoogle(ctx context.Context, id int64) error {
+	return s.must(ctx, `UPDATE users SET google_token=NULL WHERE id=$1`, id)
+}
+
+func (s *Store) NewState(ctx context.Context, userID int64) (string, error) {
+	st := secret.Token(24)
+	_, err := s.db.Exec(ctx, `INSERT INTO oauth_states VALUES ($1,$2,now()+interval '15 minutes')`, st, userID)
+	return st, err
+}
+
+func (s *Store) StateUser(ctx context.Context, state string) (User, error) {
+	return scanUser(s.db.QueryRow(ctx, `SELECT `+userCols+` FROM oauth_states o JOIN users u ON u.id=o.user_id WHERE o.state=$1 AND o.expires_at>now()`, state))
+}
+
+// TakeState memakai state tepat satu kali.
+func (s *Store) TakeState(ctx context.Context, state string) (User, error) {
+	return scanUser(s.db.QueryRow(ctx, `WITH o AS (DELETE FROM oauth_states WHERE state=$1 AND expires_at>now() RETURNING user_id)
+		SELECT `+userCols+` FROM o JOIN users u ON u.id=o.user_id`, state))
+}
+
+// ---- Usulan ----
+
+func (s *Store) AddDraft(ctx context.Context, userID int64, it ai.Item) (id int64, err error) {
+	err = s.db.QueryRow(ctx, `INSERT INTO drafts (user_id, item) VALUES ($1,$2) RETURNING id`, userID, it).Scan(&id)
+	return
+}
+
+// takeDraft menutup usulan sekali saja, jadi tombol yang ditekan dua kali aman.
+func takeDraft(ctx context.Context, tx pgx.Tx, userID, id int64, status string) (it ai.Item, err error) {
+	err = notFound(tx.QueryRow(ctx, `UPDATE drafts SET status=$3 WHERE id=$1 AND user_id=$2 AND status='open' RETURNING item`, id, userID, status).Scan(&it))
+	return
+}
+
+func (s *Store) RejectDraft(ctx context.Context, userID, id int64) (it ai.Item, err error) {
+	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		it, err = takeDraft(ctx, tx, userID, id, "rejected")
+		return err
+	})
+	return
+}
+
+// AcceptDraft menyimpan usulan menjadi pengingat atau catatan kendaraan.
+func (s *Store) AcceptDraft(ctx context.Context, u User, id int64, now time.Time) (it ai.Item, r Reminder, v Vehicle, err error) {
+	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		var e error
+		// Mengunci baris pengguna membuat pemeriksaan batas di bawah aman dari balapan.
+		if _, e = tx.Exec(ctx, `SELECT 1 FROM users WHERE id=$1 FOR UPDATE`, u.ID); e != nil {
+			return e
+		}
+		if it, e = takeDraft(ctx, tx, u.ID, id, "saved"); e != nil {
+			return e
+		}
+		if it.Kind == ai.KindOil {
+			v, e = saveOil(ctx, tx, u, it, now)
+		} else {
+			r, e = saveReminder(ctx, tx, u, it, now)
+		}
+		return e
+	})
+	return
+}
+
+// ---- Pengingat ----
+
+type Reminder struct {
+	ID, UserID   int64
+	Title, Notes string
+	Anchor       time.Time // di zona TZ
+	TZ           string
+	AllDay       bool
+	Freq         schedule.Freq
+	Every        int
+	Leads        []int
+	Status       string
+	DoneThrough  time.Time
+	Due, Notify  *time.Time
+	SnoozeDue    *time.Time
+	SnoozeUntil  *time.Time
+}
+
+func (r Reminder) Rule() schedule.Rule {
+	return schedule.Rule{Anchor: r.Anchor, Freq: r.Freq, Every: r.Every}
+}
+
+const remCols = `r.id, r.user_id, r.title, r.notes, r.anchor, r.tz, r.all_day, r.freq, r.every, r.leads, r.status, r.done_through, r.next_due, r.next_notify, r.snooze_due, r.snooze_until`
+
+func (r *Reminder) dest() []any {
+	return []any{&r.ID, &r.UserID, &r.Title, &r.Notes, &r.Anchor, &r.TZ, &r.AllDay, &r.Freq, &r.Every, &r.Leads, &r.Status,
+		&r.DoneThrough, &r.Due, &r.Notify, &r.SnoozeDue, &r.SnoozeUntil}
+}
+
+func (r *Reminder) localize() {
+	a := r.Anchor
+	r.Anchor = time.Date(a.Year(), a.Month(), a.Day(), a.Hour(), a.Minute(), 0, 0, loadLoc(r.TZ))
+}
+
+func scanReminder(row pgx.Row) (r Reminder, err error) {
+	err = notFound(row.Scan(r.dest()...))
+	r.localize()
+	return
+}
+
+// reschedule mengisi jadwal berikutnya setelah `after`.
+func (r *Reminder) reschedule(after time.Time) {
+	r.Due, r.Notify = nil, nil
+	if n, d, ok := r.Rule().Next(r.Leads, r.DoneThrough, after); ok {
+		r.Due, r.Notify = &d, &n
+	}
+}
+
+func saveReminder(ctx context.Context, tx pgx.Tx, u User, it ai.Item, now time.Time) (Reminder, error) {
+	r := Reminder{UserID: u.ID, Title: it.Title, Notes: it.Notes, TZ: u.TZ, AllDay: it.Time == "", Freq: it.Freq, Every: it.Every, Status: "active"}
+	clock := it.Time
+	if r.AllDay {
+		clock = "08:00"
+	}
+	var err error
+	if r.Anchor, err = time.ParseInLocation("2006-01-02 15:04", it.Date+" "+clock, u.Loc()); err != nil {
+		return r, err
+	}
+	for _, d := range it.LeadDays {
+		r.Leads = append(r.Leads, d*24*60)
+	}
+	if len(r.Leads) == 0 {
+		r.Leads = schedule.DefaultLeads(r.Freq, r.AllDay)
+	}
+	if r.Leads == nil {
+		r.Leads = []int{}
+	}
+	if r.reschedule(now); r.Notify == nil {
+		return r, ErrPast
+	}
+	var n int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM reminders WHERE user_id=$1 AND status='active'`, u.ID).Scan(&n); err != nil {
+		return r, err
+	}
+	if n >= maxReminders {
+		return r, ErrLimit
+	}
+	wall := time.Date(r.Anchor.Year(), r.Anchor.Month(), r.Anchor.Day(), r.Anchor.Hour(), r.Anchor.Minute(), 0, 0, time.UTC)
+	err = tx.QueryRow(ctx, `INSERT INTO reminders (user_id,title,notes,anchor,tz,all_day,freq,every,leads,next_due,next_notify)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
+		u.ID, r.Title, r.Notes, wall, r.TZ, r.AllDay, r.Freq, r.Every, r.Leads, r.Due, r.Notify).Scan(&r.ID)
+	return r, err
+}
+
+func (s *Store) Reminders(ctx context.Context, userID int64) ([]Reminder, error) {
+	rows, err := s.db.Query(ctx, `SELECT `+remCols+` FROM reminders r WHERE user_id=$1 AND status='active'
+		ORDER BY coalesce(next_due, snooze_until), id`, userID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Reminder, error) { return scanReminder(row) })
+}
+
+func (s *Store) Reminder(ctx context.Context, userID, id int64) (Reminder, error) {
+	return scanReminder(s.db.QueryRow(ctx, `SELECT `+remCols+` FROM reminders r WHERE id=$1 AND user_id=$2 AND status<>'deleted'`, id, userID))
+}
+
+func (s *Store) DeleteReminder(ctx context.Context, userID, id int64) error {
+	return s.must(ctx, `UPDATE reminders SET status='deleted', cal_synced=false, cal_after=now(), snooze_until=NULL, snooze_due=NULL
+		WHERE id=$1 AND user_id=$2 AND status<>'deleted'`, id, userID)
+}
+
+func (s *Store) Snooze(ctx context.Context, userID, id int64, due, until time.Time) error {
+	return s.must(ctx, `UPDATE reminders SET snooze_due=$3, snooze_until=$4, status='active' WHERE id=$1 AND user_id=$2 AND status<>'deleted'`, id, userID, due, until)
+}
+
+// Complete menandai kejadian `due` selesai dan melompat ke kejadian berikutnya.
+func (s *Store) Complete(ctx context.Context, userID, id int64, due, now time.Time) (r Reminder, err error) {
+	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		var e error
+		r, e = scanReminder(tx.QueryRow(ctx, `SELECT `+remCols+` FROM reminders r WHERE id=$1 AND user_id=$2 AND status<>'deleted' FOR UPDATE`, id, userID))
+		if e != nil {
+			return e
+		}
+		if due.After(r.DoneThrough) {
+			r.DoneThrough = due
+		}
+		r.SnoozeDue, r.SnoozeUntil = nil, nil
+		r.reschedule(now)
+		return saveSchedule(ctx, tx, &r)
+	})
+	return
+}
+
+func saveSchedule(ctx context.Context, tx pgx.Tx, r *Reminder) error {
+	r.Status = "active"
+	if r.Notify == nil && r.SnoozeUntil == nil {
+		r.Status = "done"
+	}
+	_, err := tx.Exec(ctx, `UPDATE reminders SET done_through=$2, next_due=$3, next_notify=$4, snooze_due=$5, snooze_until=$6, status=$7 WHERE id=$1`,
+		r.ID, r.DoneThrough, r.Due, r.Notify, r.SnoozeDue, r.SnoozeUntil, r.Status)
+	return err
+}
+
+// NotifyOne mengambil satu pengingat yang waktunya tiba, menjalankan send, lalu
+// memajukan jadwal. Baris terkunci selama pengiriman, jadi aman untuk banyak instance.
+// Bila send gagal, dicoba lagi 2 menit kemudian.
+func (s *Store) NotifyOne(ctx context.Context, now time.Time, send func(User, Reminder, time.Time) error) (found bool, err error) {
+	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		var r Reminder
+		var u User
+		e := tx.QueryRow(ctx, `SELECT `+remCols+`, u.id, u.telegram_id, u.tz FROM reminders r JOIN users u ON u.id=r.user_id
+			WHERE r.status='active' AND NOT u.blocked AND (r.next_notify<=$1 OR r.snooze_until<=$1)
+			ORDER BY least(r.next_notify, r.snooze_until) LIMIT 1 FOR UPDATE OF r SKIP LOCKED`, now).
+			Scan(append(r.dest(), &u.ID, &u.TelegramID, &u.TZ)...)
+		if errors.Is(e, pgx.ErrNoRows) {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		found = true
+		r.localize()
+		snoozed := r.SnoozeUntil != nil && !r.SnoozeUntil.After(now)
+		due := r.Due
+		if snoozed {
+			due = r.SnoozeDue
+		}
+		if e := send(u, r, *due); e != nil {
+			col := "next_notify"
+			if snoozed {
+				col = "snooze_until"
+			}
+			_, e = tx.Exec(ctx, `UPDATE reminders SET `+col+`=$2 WHERE id=$1`, r.ID, now.Add(2*time.Minute))
+			return e
+		}
+		if snoozed {
+			r.SnoozeDue, r.SnoozeUntil = nil, nil
+		} else {
+			r.reschedule(now)
+		}
+		return saveSchedule(ctx, tx, &r)
+	})
+	return
+}
+
+// ---- Kendaraan ----
+
+type Vehicle struct {
+	ID, UserID  int64
+	Name        string
+	LastOilKM   int
+	LastOilDate time.Time
+	IntervalKM  int
+	CurrentKM   int
+	CurrentAt   time.Time
+}
+
+func (v Vehicle) Remaining() int { return v.LastOilKM + v.IntervalKM - v.CurrentKM }
+
+// Forecast memperkirakan tanggal ganti oli dari rata-rata pemakaian.
+func (v Vehicle) Forecast() (time.Time, bool) {
+	days, km := int(v.CurrentAt.Sub(v.LastOilDate).Hours()/24), v.CurrentKM-v.LastOilKM
+	if days < 7 || km <= 0 || v.Remaining() <= 0 {
+		return time.Time{}, false
+	}
+	left := v.Remaining() * days / km
+	return v.CurrentAt.AddDate(0, 0, left), left < 3650
+}
+
+const vehCols = `v.id, v.user_id, v.name, v.last_oil_km, v.last_oil_date, v.interval_km, v.current_km, v.current_km_at`
+
+func (v *Vehicle) dest() []any {
+	return []any{&v.ID, &v.UserID, &v.Name, &v.LastOilKM, &v.LastOilDate, &v.IntervalKM, &v.CurrentKM, &v.CurrentAt}
+}
+
+func scanVehicle(r pgx.Row) (v Vehicle, err error) { err = notFound(r.Scan(v.dest()...)); return }
+
+func monthlyCheck(now time.Time) time.Time {
+	r := schedule.Rule{Anchor: time.Date(now.Year(), now.Month(), now.Day(), 9, 0, 0, 0, now.Location()), Freq: schedule.Monthly, Every: 1}
+	t, _ := r.At(1)
+	return t
+}
+
+func saveOil(ctx context.Context, tx pgx.Tx, u User, it ai.Item, now time.Time) (Vehicle, error) {
+	now = now.In(u.Loc())
+	today, date := now.Format(time.DateOnly), it.Date
+	if date == "" || date > today {
+		date = today
+	}
+	var n int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM vehicles WHERE user_id=$1 AND lower(name)<>lower($2)`, u.ID, it.Title).Scan(&n); err != nil {
+		return Vehicle{}, err
+	}
+	if n >= maxVehicles {
+		return Vehicle{}, ErrLimit
+	}
+	return scanVehicle(tx.QueryRow(ctx, `INSERT INTO vehicles AS v (user_id,name,last_oil_km,last_oil_date,interval_km,current_km,current_km_at,next_check)
+		VALUES ($1,$2,$3,$4::text::date,$5,$3,$4::text::date,$6)
+		ON CONFLICT (user_id, lower(name)) DO UPDATE SET last_oil_km=excluded.last_oil_km, last_oil_date=excluded.last_oil_date,
+			interval_km=excluded.interval_km, next_check=excluded.next_check,
+			current_km_at=CASE WHEN v.current_km>excluded.current_km THEN v.current_km_at ELSE excluded.current_km_at END,
+			current_km=greatest(v.current_km, excluded.current_km)
+		RETURNING `+vehCols, u.ID, it.Title, it.KM, date, it.IntervalKM, monthlyCheck(now)))
+}
+
+func (s *Store) Vehicles(ctx context.Context, userID int64) ([]Vehicle, error) {
+	rows, err := s.db.Query(ctx, `SELECT `+vehCols+` FROM vehicles v WHERE user_id=$1 ORDER BY lower(name)`, userID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Vehicle, error) { return scanVehicle(r) })
+}
+
+// SetKM mencatat KM saat ini. KM yang lebih kecil dari catatan terakhir ditolak (ErrPast).
+func (s *Store) SetKM(ctx context.Context, u User, vehicleID int64, km int, now time.Time) (Vehicle, error) {
+	v, err := scanVehicle(s.db.QueryRow(ctx, `UPDATE vehicles v SET current_km=$3, current_km_at=$4::text::date
+		WHERE id=$1 AND user_id=$2 AND current_km<=$3 RETURNING `+vehCols, vehicleID, u.ID, km, now.In(u.Loc()).Format(time.DateOnly)))
+	if !errors.Is(err, ErrNotFound) {
+		return v, err
+	}
+	v, err = scanVehicle(s.db.QueryRow(ctx, `SELECT `+vehCols+` FROM vehicles v WHERE id=$1 AND user_id=$2`, vehicleID, u.ID))
+	if err == nil {
+		err = ErrPast
+	}
+	return v, err
+}
+
+// OilChanged mencatat ganti oli pada KM terakhir yang dilaporkan.
+func (s *Store) OilChanged(ctx context.Context, u User, vehicleID int64, now time.Time) (Vehicle, error) {
+	now = now.In(u.Loc())
+	return scanVehicle(s.db.QueryRow(ctx, `UPDATE vehicles v SET last_oil_km=current_km, last_oil_date=$3::text::date, current_km_at=$3::text::date, next_check=$4
+		WHERE id=$1 AND user_id=$2 RETURNING `+vehCols, vehicleID, u.ID, now.Format(time.DateOnly), monthlyCheck(now)))
+}
+
+func (s *Store) DeleteVehicle(ctx context.Context, userID, id int64) error {
+	return s.must(ctx, `DELETE FROM vehicles WHERE id=$1 AND user_id=$2`, id, userID)
+}
+
+func (s *Store) AddPrompt(ctx context.Context, userID, messageID, vehicleID int64) error {
+	_, err := s.db.Exec(ctx, `INSERT INTO prompts VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, userID, messageID, vehicleID)
+	return err
+}
+
+func (s *Store) PromptVehicle(ctx context.Context, userID, messageID int64) (id int64, err error) {
+	err = notFound(s.db.QueryRow(ctx, `SELECT vehicle_id FROM prompts WHERE user_id=$1 AND message_id=$2`, userID, messageID).Scan(&id))
+	return
+}
+
+// CheckOne menanyakan KM satu kendaraan yang jadwal bulanannya tiba.
+func (s *Store) CheckOne(ctx context.Context, now time.Time, ask func(User, Vehicle) (int64, error)) (found bool, err error) {
+	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		var v Vehicle
+		var u User
+		e := tx.QueryRow(ctx, `SELECT `+vehCols+`, u.id, u.telegram_id, u.tz FROM vehicles v JOIN users u ON u.id=v.user_id
+			WHERE v.next_check<=$1 AND NOT u.blocked ORDER BY v.next_check LIMIT 1 FOR UPDATE OF v SKIP LOCKED`, now).
+			Scan(append(v.dest(), &u.ID, &u.TelegramID, &u.TZ)...)
+		if errors.Is(e, pgx.ErrNoRows) {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		found = true
+		next := monthlyCheck(now.In(u.Loc()))
+		if msg, e := ask(u, v); e != nil {
+			next = now.Add(2 * time.Minute)
+		} else if _, e := tx.Exec(ctx, `INSERT INTO prompts VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, u.ID, msg, v.ID); e != nil {
+			return e
+		}
+		_, e = tx.Exec(ctx, `UPDATE vehicles SET next_check=$2 WHERE id=$1`, v.ID, next)
+		return e
+	})
+	return
+}
+
+// ---- Email ----
+
+type Email struct {
+	ID            int64
+	Subject, Body string
+	Attempts      int
+}
+
+// QueueEmail mengabaikan email ganda dan menolak bila melewati batas harian.
+func (s *Store) QueueEmail(ctx context.Context, userID int64, messageID, subject, body string) error {
+	var n int
+	if err := s.db.QueryRow(ctx, `SELECT count(*) FROM emails WHERE user_id=$1 AND created_at>now()-interval '1 day'`, userID).Scan(&n); err != nil {
+		return err
+	}
+	if n >= maxEmailsPerDay {
+		return ErrLimit
+	}
+	_, err := s.db.Exec(ctx, `INSERT INTO emails (user_id,message_id,subject,body) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, userID, messageID, subject, body)
+	return err
+}
+
+// LeaseEmail menyewa satu email selama 5 menit; bila proses mati, email kembali ke antrean.
+func (s *Store) LeaseEmail(ctx context.Context) (e Email, u User, err error) {
+	var uid int64
+	err = notFound(s.db.QueryRow(ctx, `UPDATE emails SET attempts=attempts+1, run_after=now()+interval '5 minutes' WHERE id=(
+		SELECT id FROM emails WHERE status='queued' AND run_after<=now() ORDER BY run_after LIMIT 1 FOR UPDATE SKIP LOCKED)
+		RETURNING id, user_id, subject, body, attempts`).Scan(&e.ID, &uid, &e.Subject, &e.Body, &e.Attempts))
+	if err == nil {
+		u, err = s.User(ctx, uid)
+	}
+	return
+}
+
+func (s *Store) FinishEmail(ctx context.Context, id int64, status string) error {
+	return s.must(ctx, `UPDATE emails SET status=$2, body='', subject='' WHERE id=$1`, id, status)
+}
+
+func (s *Store) RetryEmail(ctx context.Context, id int64, wait time.Duration) error {
+	return s.must(ctx, `UPDATE emails SET run_after=$2 WHERE id=$1`, id, time.Now().Add(wait))
+}
+
+// ---- Sinkronisasi kalender ----
+
+// LeaseSync menyewa satu pengingat yang belum sama dengan Google Calendar.
+func (s *Store) LeaseSync(ctx context.Context) (r Reminder, u User, err error) {
+	r, err = scanReminder(s.db.QueryRow(ctx, `UPDATE reminders r SET cal_after=now()+interval '10 minutes' WHERE id=(
+		SELECT x.id FROM reminders x JOIN users u ON u.id=x.user_id
+		WHERE NOT x.cal_synced AND x.cal_after<=now() AND u.google_token IS NOT NULL
+		ORDER BY x.cal_after LIMIT 1 FOR UPDATE OF x SKIP LOCKED) RETURNING `+remCols))
+	if err == nil {
+		u, err = s.User(ctx, r.UserID)
+	}
+	return
+}
+
+// MarkSynced hanya berlaku bila status tidak berubah selama sinkronisasi berjalan.
+func (s *Store) MarkSynced(ctx context.Context, r Reminder) error {
+	_, err := s.db.Exec(ctx, `UPDATE reminders SET cal_synced=true WHERE id=$1 AND (status='deleted')=$2`, r.ID, r.Status == "deleted")
+	return err
+}
+
+// Cleanup menghapus data sementara yang tidak dibutuhkan lagi.
+func (s *Store) Cleanup(ctx context.Context) error {
+	for _, q := range []string{
+		`DELETE FROM oauth_states WHERE expires_at<now()`,
+		`DELETE FROM drafts WHERE created_at<now()-interval '30 days'`,
+		`DELETE FROM emails WHERE created_at<now()-interval '30 days'`,
+		`DELETE FROM prompts WHERE created_at<now()-interval '90 days'`,
+		`DELETE FROM reminders r USING users u WHERE u.id=r.user_id AND r.status='deleted' AND (r.cal_synced OR u.google_token IS NULL) AND r.created_at<now()-interval '1 day'`,
+	} {
+		if _, err := s.db.Exec(ctx, q); err != nil {
+			return err
+		}
+	}
+	return nil
+}
