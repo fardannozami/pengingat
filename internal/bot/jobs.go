@@ -67,7 +67,7 @@ func (b *Bot) Notify(ctx context.Context) (bool, error) {
 	now := b.Now()
 	return b.Store.NotifyOne(ctx, now, func(u store.User, r store.Reminder, due time.Time) error {
 		ref := fmt.Sprintf("%d:%d", r.ID, due.Unix())
-		_, err := b.TG.Send(ctx, u.TelegramID, notifyText(r, due, now), []telegram.Button{
+		_, err := b.TG.Send(ctx, u.TelegramID, notifyText(r, due, now, u.TZ), []telegram.Button{
 			{Text: "Selesai", Data: "done:" + ref}, {Text: "1 jam lagi", Data: "snz:" + ref + ":0"}, {Text: "Besok", Data: "snz:" + ref + ":1"}})
 		return b.checkBlocked(ctx, u, err)
 	})

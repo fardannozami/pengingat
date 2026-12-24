@@ -63,8 +63,11 @@ func (b *Bot) onCommand(ctx context.Context, u store.User, m *telegram.Message, 
 	case "zona":
 		tz := map[string]string{"wib": "Asia/Jakarta", "wita": "Asia/Makassar", "wit": "Asia/Jayapura"}[strings.ToLower(arg)]
 		if tz == "" && strings.Contains(arg, "/") {
-			if _, err := time.LoadLocation(arg); err == nil {
-				tz = arg
+			for _, name := range []string{arg, titleZone(arg)} {
+				if _, err := time.LoadLocation(name); err == nil {
+					tz = name
+					break
+				}
 			}
 		}
 		if tz == "" {
@@ -82,6 +85,18 @@ func (b *Bot) onCommand(ctx context.Context, u store.User, m *telegram.Message, 
 		b.say(ctx, chat, "Perintah itu tidak ada. Lihat /bantuan.")
 	}
 	return nil
+}
+
+// titleZone mengubah "america/new_york" menjadi "America/New_York".
+func titleZone(s string) string {
+	b, up := []byte(strings.ToLower(s)), true
+	for i, c := range b {
+		if up && c >= 'a' && c <= 'z' {
+			b[i] = c - 32
+		}
+		up = c == '/' || c == '_' || c == '-'
+	}
+	return string(b)
 }
 
 func (b *Bot) addManual(ctx context.Context, u store.User, arg string) error {
@@ -136,11 +151,7 @@ func (b *Bot) list(ctx context.Context, u store.User, from int) error {
 	to := min(from+pageSize, len(rs))
 	s, rows := fmt.Sprintf("<b>%d pengingat</b>, yang terdekat dulu\n", len(rs)), [][]telegram.Button{}
 	for i, r := range rs[from:to] {
-		when := "ditunda"
-		if r.Due != nil {
-			when = fmtDue(r.Due.In(r.Anchor.Location()), r.AllDay) + ", " + r.Rule().Label()
-		}
-		s += fmt.Sprintf("\n%d. <b>%s</b>\n%s", from+i+1, esc(r.Title), when)
+		s += fmt.Sprintf("\n%d. <b>%s</b>\n%s", from+i+1, esc(r.Title), nextText(r, u))
 		if i%4 == 0 {
 			rows = append(rows, nil)
 		}
@@ -183,7 +194,7 @@ func (b *Bot) cmdAI(ctx context.Context, u store.User, m *telegram.Message, arg 
 	}
 	b.say(ctx, u.TelegramID, now+`
 
-Buat key gratis di salah satu tempat ini, lalu tempel di chat:
+API key adalah kode gratis yang membuat bot ini bisa memahami kalimat Anda. Buat di salah satu tempat ini, lalu tempel di chat:
 
 <b>Gemini</b>: `+b.AI.Providers["gemini"].KeyURL+`
 <code>/ai gemini KEY_ANDA</code>
@@ -332,7 +343,7 @@ func (b *Bot) onButton(ctx context.Context, u store.User, q *telegram.Callback) 
 		if it.Kind == ai.KindOil {
 			edit("Tersimpan.\n\n" + vehicleText(v))
 		} else {
-			edit("Tersimpan.\n\n" + reminderText(r))
+			edit("Tersimpan.\n\n" + savedText(r, u, now))
 		}
 		return "Tersimpan", nil
 	case "no":
@@ -348,19 +359,23 @@ func (b *Bot) onButton(ctx context.Context, u store.User, q *telegram.Callback) 
 		}
 		s := "Selesai: <b>" + esc(r.Title) + "</b>"
 		if r.Due != nil {
-			s += "\nBerikutnya " + fmtDue(r.Due.In(r.Anchor.Location()), r.AllDay)
+			s += "\nBerikutnya " + dueText(r, *r.Due, u.TZ)
 		}
 		edit(s)
 	case "snz":
-		until, text := now.Add(time.Hour), "Diingatkan lagi satu jam lagi"
+		until, due := now.Add(time.Hour), time.Unix(arg(2), 0)
 		if arg(3) == 1 {
 			l := now.In(u.Loc())
-			until, text = time.Date(l.Year(), l.Month(), l.Day()+1, 8, 0, 0, 0, l.Location()), "Diingatkan lagi besok pukul 08.00"
+			until = time.Date(l.Year(), l.Month(), l.Day()+1, 8, 0, 0, 0, l.Location())
+			// Acara besok pagi buta: jangan sampai diingatkan setelah acaranya lewat.
+			if h := due.Add(-time.Hour); due.After(now) && until.After(due) && h.After(now) {
+				until = h
+			}
 		}
-		if err := b.Store.Snooze(ctx, u.ID, id, time.Unix(arg(2), 0), until); err != nil {
+		if err := b.Store.Snooze(ctx, u.ID, id, due, until); err != nil {
 			return "", err
 		}
-		return text, nil
+		return "Diingatkan lagi " + fmtDue(until.In(u.Loc()), false), nil
 	case "list":
 		return "", b.list(ctx, u, int(id))
 	case "show":
@@ -368,7 +383,7 @@ func (b *Bot) onButton(ctx context.Context, u store.User, q *telegram.Callback) 
 		if err != nil {
 			return "", err
 		}
-		b.say(ctx, u.TelegramID, reminderText(r), []telegram.Button{{Text: "Hapus", Data: fmt.Sprintf("del:%d", id)}, {Text: "Tutup", Data: "close"}})
+		b.say(ctx, u.TelegramID, reminderText(r, u), []telegram.Button{{Text: "Hapus", Data: fmt.Sprintf("del:%d", id)}, {Text: "Tutup", Data: "close"}})
 	case "del":
 		r, err := b.Store.Reminder(ctx, u.ID, id)
 		if err != nil {

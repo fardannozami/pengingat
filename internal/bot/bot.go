@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/fardannozami/pengingat/internal/ai"
 	"github.com/fardannozami/pengingat/internal/config"
@@ -141,7 +142,10 @@ func (b *Bot) onMessage(ctx context.Context, u store.User, m *telegram.Message) 
 		return b.saveKey(ctx, u, m.ID, p, text)
 	}
 	if strings.HasPrefix(text, "/") {
-		cmd, arg, _ := strings.Cut(text, " ")
+		cmd, arg := text, ""
+		if i := strings.IndexFunc(text, unicode.IsSpace); i > 0 {
+			cmd, arg = text[:i], text[i:]
+		}
 		cmd, _, _ = strings.Cut(cmd[1:], "@")
 		return b.onCommand(ctx, u, m, strings.ToLower(cmd), strings.TrimSpace(arg))
 	}

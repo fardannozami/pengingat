@@ -32,6 +32,16 @@ func fmtDue(t time.Time, allDay bool) string {
 	return fmtDate(t) + " pukul " + t.Format("15.04")
 }
 
+// dueText menyebut zona waktu bila berbeda dari zona pengguna sekarang.
+func dueText(r store.Reminder, due time.Time, userTZ string) string {
+	due = due.In(r.Anchor.Location())
+	s := fmtDue(due, r.AllDay)
+	if !r.AllDay && r.TZ != userTZ {
+		s += " " + due.Format("MST")
+	}
+	return s
+}
+
 func num(n int) string {
 	s := strconv.Itoa(n)
 	for i := len(s) - 3; i > 0; i -= 3 {
@@ -91,13 +101,13 @@ func keyProvider(s string) string {
 	if strings.HasPrefix(s, "gsk_") {
 		return "groq"
 	}
-	if strings.HasPrefix(s, "AIza") {
+	if strings.HasPrefix(s, "AIza") || strings.HasPrefix(s, "AQ.") {
 		return "gemini"
 	}
 	return ""
 }
 
-func leadLabel(leads []int) string {
+func leadLabel(leads []int, allDay bool) string {
 	leads = slices.Clone(leads)
 	slices.Sort(leads)
 	slices.Reverse(leads)
@@ -112,6 +122,9 @@ func leadLabel(leads []int) string {
 		default:
 			out = append(out, fmt.Sprintf("%d menit sebelumnya", l))
 		}
+	}
+	if allDay {
+		return strings.Join(append(out, "hari H"), ", ") + " pukul 08.00"
 	}
 	return strings.Join(append(out, "saat waktunya"), ", ")
 }
@@ -133,28 +146,47 @@ func describe(it ai.Item) string {
 	if len(it.Leads) > 0 {
 		leads = it.Leads
 	}
-	s := fmt.Sprintf("<b>%s</b>\n%s, %s\nDiingatkan: %s", esc(it.Title), when, schedule.Rule{Freq: it.Freq, Every: it.Every}.Label(), leadLabel(leads))
+	s := fmt.Sprintf("<b>%s</b>\n%s, %s\nDiingatkan: %s", esc(it.Title), when, schedule.Rule{Freq: it.Freq, Every: it.Every}.Label(), leadLabel(leads, it.Time == ""))
 	if it.Notes != "" {
 		s += "\n" + esc(it.Notes)
 	}
 	return s
 }
 
-func reminderText(r store.Reminder) string {
-	s := "<b>" + esc(r.Title) + "</b>\n"
-	if r.Due != nil {
-		s += fmtDue(r.Due.In(r.Anchor.Location()), r.AllDay) + ", " + r.Rule().Label()
-	} else {
-		s += "Ditunda"
+// nextText menjelaskan kapan pengingat ini berikutnya.
+func nextText(r store.Reminder, u store.User) string {
+	switch {
+	case r.Due != nil:
+		return dueText(r, *r.Due, u.TZ) + ", " + r.Rule().Label()
+	case r.SnoozeUntil != nil:
+		return "Ditunda sampai " + fmtDue(r.SnoozeUntil.In(u.Loc()), false)
 	}
-	s += "\nDiingatkan: " + leadLabel(r.Leads)
+	return "Sudah selesai"
+}
+
+func reminderText(r store.Reminder, u store.User) string {
+	s := "<b>" + esc(r.Title) + "</b>\n" + nextText(r, u) + "\nDiingatkan: " + leadLabel(r.Leads, r.AllDay)
 	if r.Notes != "" {
 		s += "\n" + esc(r.Notes)
 	}
 	return s
 }
 
-func notifyText(r store.Reminder, due, now time.Time) string {
+// savedText menyebut pengingat pertama yang benar-benar akan dikirim, karena
+// sebagian jarak bisa sudah terlewat saat disimpan.
+func savedText(r store.Reminder, u store.User, now time.Time) string {
+	first := "sekarang"
+	if r.Notify.After(now) {
+		first = fmtDue(r.Notify.In(u.Loc()), false)
+	}
+	s := "<b>" + esc(r.Title) + "</b>\n" + nextText(r, u) + "\nPengingat pertama: " + first
+	if r.Notes != "" {
+		s += "\n" + esc(r.Notes)
+	}
+	return s
+}
+
+func notifyText(r store.Reminder, due, now time.Time, userTZ string) string {
 	loc := r.Anchor.Location()
 	due, now = due.In(loc), now.In(loc)
 	a := time.Date(due.Year(), due.Month(), due.Day(), 0, 0, 0, 0, time.UTC)
@@ -170,7 +202,7 @@ func notifyText(r store.Reminder, due, now time.Time) string {
 	default:
 		when = "Terlewat"
 	}
-	s := fmt.Sprintf("<b>%s: %s</b>\n%s", when, esc(r.Title), fmtDue(due, r.AllDay))
+	s := fmt.Sprintf("<b>%s: %s</b>\n%s", when, esc(r.Title), dueText(r, due, userTZ))
 	if r.Notes != "" {
 		s += "\n" + esc(r.Notes)
 	}
