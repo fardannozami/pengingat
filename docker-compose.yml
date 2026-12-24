@@ -1,0 +1,22 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://pengingat:${POSTGRES_PASSWORD:?isi POSTGRES_PASSWORD di .env}@db:5432/pengingat
+    ports: ["127.0.0.1:8090:8090"]
+    depends_on:
+      db: { condition: service_healthy }
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: pengingat
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes: ["db:/var/lib/postgresql"]
+    healthcheck:
+      test: pg_isready -U pengingat -h 127.0.0.1
+      interval: 5s
+volumes:
+  db:
