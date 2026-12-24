@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS vehicles (
   interval_km   int NOT NULL,
   current_km    int NOT NULL,
   current_km_at date NOT NULL,
+  check_day     int NOT NULL, -- tanggal tanya KM; 31 berarti akhir bulan
   next_check    timestamptz NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS vehicles_name ON vehicles (user_id, lower(name));

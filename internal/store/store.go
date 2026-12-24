@@ -22,6 +22,7 @@ var (
 	ErrNotFound = errors.New("tidak ditemukan")
 	ErrLimit    = errors.New("batas tercapai")
 	ErrPast     = errors.New("waktunya sudah lewat")
+	ErrOddKM    = errors.New("KM tidak wajar")
 )
 
 // Batas per pengguna supaya satu akun tidak bisa memenuhi database.
@@ -29,6 +30,7 @@ const (
 	maxReminders    = 500
 	maxVehicles     = 20
 	maxEmailsPerDay = 50
+	maxKMJump       = 20_000 // di atas ini kemungkinan besar salah ketik
 )
 
 type Store struct{ db *pgxpool.Pool }
@@ -431,10 +433,10 @@ func (v *Vehicle) dest() []any {
 
 func scanVehicle(r pgx.Row) (v Vehicle, err error) { err = notFound(r.Scan(v.dest()...)); return }
 
-func monthlyCheck(now time.Time) time.Time {
-	r := schedule.Rule{Anchor: time.Date(now.Year(), now.Month(), now.Day(), 9, 0, 0, 0, now.Location()), Freq: schedule.Monthly, Every: 1}
-	t, _ := r.At(1)
-	return t
+// monthlyCheck mengembalikan tanggal `day` bulan depan pukul 09.00.
+func monthlyCheck(now time.Time, day int) time.Time {
+	first := time.Date(now.Year(), now.Month()+1, 1, 9, 0, 0, 0, now.Location())
+	return first.AddDate(0, 0, min(day, first.AddDate(0, 1, -1).Day())-1)
 }
 
 func saveOil(ctx context.Context, tx pgx.Tx, u User, it ai.Item, now time.Time) (Vehicle, error) {
@@ -450,13 +452,14 @@ func saveOil(ctx context.Context, tx pgx.Tx, u User, it ai.Item, now time.Time) 
 	if n >= maxVehicles {
 		return Vehicle{}, ErrLimit
 	}
-	return scanVehicle(tx.QueryRow(ctx, `INSERT INTO vehicles AS v (user_id,name,last_oil_km,last_oil_date,interval_km,current_km,current_km_at,next_check)
-		VALUES ($1,$2,$3,$4::text::date,$5,$3,$4::text::date,$6)
+	return scanVehicle(tx.QueryRow(ctx, `INSERT INTO vehicles AS v (user_id,name,last_oil_km,last_oil_date,interval_km,current_km,current_km_at,next_check,check_day)
+		VALUES ($1,$2,$3,$4::text::date,$5,$3,$4::text::date,$6,$8)
 		ON CONFLICT (user_id, lower(name)) DO UPDATE SET last_oil_km=excluded.last_oil_km, last_oil_date=excluded.last_oil_date,
-			interval_km=excluded.interval_km, next_check=excluded.next_check,
-			current_km_at=CASE WHEN v.current_km>excluded.current_km THEN v.current_km_at ELSE excluded.current_km_at END,
-			current_km=greatest(v.current_km, excluded.current_km)
-		RETURNING `+vehCols, u.ID, it.Title, it.KM, date, it.IntervalKM, monthlyCheck(now)))
+			interval_km=excluded.interval_km, next_check=excluded.next_check, check_day=excluded.check_day,
+			-- Ganti oli hari ini berarti KM-nya juga KM sekarang, termasuk untuk membetulkan salah ketik.
+			current_km_at=CASE WHEN $4<>$7 AND v.current_km>excluded.current_km THEN v.current_km_at ELSE excluded.current_km_at END,
+			current_km=CASE WHEN $4<>$7 THEN greatest(v.current_km, excluded.current_km) ELSE excluded.current_km END
+		RETURNING `+vehCols, u.ID, it.Title, it.KM, date, it.IntervalKM, monthlyCheck(now, now.Day()), today, now.Day()))
 }
 
 func (s *Store) Vehicles(ctx context.Context, userID int64) ([]Vehicle, error) {
@@ -467,25 +470,28 @@ func (s *Store) Vehicles(ctx context.Context, userID int64) ([]Vehicle, error) {
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Vehicle, error) { return scanVehicle(r) })
 }
 
-// SetKM mencatat KM saat ini. KM yang lebih kecil dari catatan terakhir ditolak (ErrPast).
-func (s *Store) SetKM(ctx context.Context, u User, vehicleID int64, km int, now time.Time) (Vehicle, error) {
+// SetKM mencatat KM saat ini. KM yang mundur atau melonjak jauh ditolak dengan
+// ErrOddKM kecuali force, yaitu setelah pengguna menegaskannya.
+func (s *Store) SetKM(ctx context.Context, u User, vehicleID int64, km int, force bool, now time.Time) (Vehicle, error) {
 	v, err := scanVehicle(s.db.QueryRow(ctx, `UPDATE vehicles v SET current_km=$3, current_km_at=$4::text::date
-		WHERE id=$1 AND user_id=$2 AND current_km<=$3 RETURNING `+vehCols, vehicleID, u.ID, km, now.In(u.Loc()).Format(time.DateOnly)))
+		WHERE id=$1 AND user_id=$2 AND ($5 OR $3 BETWEEN current_km AND current_km+$6) RETURNING `+vehCols,
+		vehicleID, u.ID, km, now.In(u.Loc()).Format(time.DateOnly), force, maxKMJump))
 	if !errors.Is(err, ErrNotFound) {
 		return v, err
 	}
 	v, err = scanVehicle(s.db.QueryRow(ctx, `SELECT `+vehCols+` FROM vehicles v WHERE id=$1 AND user_id=$2`, vehicleID, u.ID))
 	if err == nil {
-		err = ErrPast
+		err = ErrOddKM
 	}
 	return v, err
 }
 
-// OilChanged mencatat ganti oli pada KM terakhir yang dilaporkan.
-func (s *Store) OilChanged(ctx context.Context, u User, vehicleID int64, now time.Time) (Vehicle, error) {
+// OilChanged mencatat ganti oli pada KM terakhir yang dilaporkan. lastOil adalah
+// KM ganti oli saat tombolnya dibuat, supaya tombol di pesan lama tidak berlaku.
+func (s *Store) OilChanged(ctx context.Context, u User, vehicleID int64, lastOil int, now time.Time) (Vehicle, error) {
 	now = now.In(u.Loc())
-	return scanVehicle(s.db.QueryRow(ctx, `UPDATE vehicles v SET last_oil_km=current_km, last_oil_date=$3::text::date, current_km_at=$3::text::date, next_check=$4
-		WHERE id=$1 AND user_id=$2 RETURNING `+vehCols, vehicleID, u.ID, now.Format(time.DateOnly), monthlyCheck(now)))
+	return scanVehicle(s.db.QueryRow(ctx, `UPDATE vehicles v SET last_oil_km=current_km, last_oil_date=$3::text::date, current_km_at=$3::text::date, next_check=$4, check_day=$5
+		WHERE id=$1 AND user_id=$2 AND last_oil_km=$6 RETURNING `+vehCols, vehicleID, u.ID, now.Format(time.DateOnly), monthlyCheck(now, now.Day()), now.Day(), lastOil))
 }
 
 func (s *Store) DeleteVehicle(ctx context.Context, userID, id int64) error {
@@ -507,9 +513,10 @@ func (s *Store) CheckOne(ctx context.Context, now time.Time, ask func(User, Vehi
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var v Vehicle
 		var u User
-		e := tx.QueryRow(ctx, `SELECT `+vehCols+`, u.id, u.telegram_id, u.tz FROM vehicles v JOIN users u ON u.id=v.user_id
+		var day int
+		e := tx.QueryRow(ctx, `SELECT `+vehCols+`, v.check_day, u.id, u.telegram_id, u.tz FROM vehicles v JOIN users u ON u.id=v.user_id
 			WHERE v.next_check<=$1 AND NOT u.blocked ORDER BY v.next_check LIMIT 1 FOR UPDATE OF v SKIP LOCKED`, now).
-			Scan(append(v.dest(), &u.ID, &u.TelegramID, &u.TZ)...)
+			Scan(append(v.dest(), &day, &u.ID, &u.TelegramID, &u.TZ)...)
 		if errors.Is(e, pgx.ErrNoRows) {
 			return nil
 		}
@@ -517,7 +524,7 @@ func (s *Store) CheckOne(ctx context.Context, now time.Time, ask func(User, Vehi
 			return e
 		}
 		found = true
-		next := monthlyCheck(now.In(u.Loc()))
+		next := monthlyCheck(now.In(u.Loc()), day)
 		if msg, e := ask(u, v); e != nil {
 			next = now.Add(2 * time.Minute)
 		} else if _, e := tx.Exec(ctx, `INSERT INTO prompts VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, u.ID, msg, v.ID); e != nil {

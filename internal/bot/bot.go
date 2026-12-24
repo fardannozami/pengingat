@@ -153,13 +153,16 @@ func (b *Bot) onMessage(ctx context.Context, u store.User, m *telegram.Message) 
 				b.say(ctx, u.TelegramID, "Balas dengan angka KM saja, misalnya <code>15300</code>.")
 				return nil
 			}
-			return b.recordKM(ctx, u, id, km)
+			return b.recordKM(ctx, u, id, km, false)
 		}
 		if !errors.Is(err, store.ErrNotFound) {
 			return err
 		}
 	}
 	if km, ok := parseKM(text); ok {
+		if m.ReplyTo != nil { // membalas pertanyaan yang kendaraannya sudah dihapus
+			return b.askVehicle(ctx, u, km)
+		}
 		return b.kmFor(ctx, u, "", km)
 	}
 	return b.freeText(ctx, u, text)
@@ -243,39 +246,50 @@ func (b *Bot) kmFor(ctx context.Context, u store.User, name string, km int) erro
 	if err != nil {
 		return err
 	}
+	name = strings.ToLower(name)
 	var hit []store.Vehicle
 	for _, v := range vs {
-		if name == "" || strings.EqualFold(v.Name, name) {
+		n := strings.ToLower(v.Name)
+		if n == name {
+			return b.recordKM(ctx, u, v.ID, km, false)
+		}
+		// "motor Beat" tetap mengenai "Beat". Nama asing tidak pernah ditebak.
+		if name == "" || strings.Contains(name, n) || strings.Contains(n, name) {
 			hit = append(hit, v)
 		}
 	}
-	// Nama dari kalimat bebas sering tidak persis; satu kendaraan berarti sudah jelas.
-	if len(hit) == 0 && len(vs) == 1 {
-		hit = vs
+	if len(hit) != 1 {
+		return b.askVehicle(ctx, u, km)
 	}
-	switch {
-	case len(vs) == 0:
-		b.say(ctx, u.TelegramID, "Belum ada kendaraan. Catat ganti oli terakhir dulu:\n<code>/oli Beat | 12000 | 2000</code>\n(nama, KM saat ganti oli, jarak ganti oli)")
-		return nil
-	case len(hit) != 1:
-		names := []string{}
-		for _, v := range vs {
-			names = append(names, fmt.Sprintf("<code>/km %s %d</code>", esc(v.Name), km))
-		}
-		b.say(ctx, u.TelegramID, "Kendaraan yang mana?\n"+strings.Join(names, "\n"))
-		return nil
-	}
-	return b.recordKM(ctx, u, hit[0].ID, km)
+	return b.recordKM(ctx, u, hit[0].ID, km, false)
 }
 
-func (b *Bot) recordKM(ctx context.Context, u store.User, vehicleID int64, km int) error {
-	v, err := b.Store.SetKM(ctx, u, vehicleID, km, b.Now())
+func (b *Bot) askVehicle(ctx context.Context, u store.User, km int) error {
+	vs, err := b.Store.Vehicles(ctx, u.ID)
+	if err != nil {
+		return err
+	}
+	if len(vs) == 0 {
+		b.say(ctx, u.TelegramID, "Belum ada kendaraan. Catat ganti oli terakhir dulu:\n<code>/oli Beat | 12000 | 2000</code>\n(nama, KM saat ganti oli, jarak ganti oli)")
+		return nil
+	}
+	rows := [][]telegram.Button{}
+	for _, v := range vs {
+		rows = append(rows, []telegram.Button{{Text: v.Name, Data: fmt.Sprintf("km:%d:%d", v.ID, km)}})
+	}
+	b.say(ctx, u.TelegramID, "KM "+num(km)+" untuk kendaraan yang mana?\nKalau belum ada di sini, catat dulu dengan <code>/oli Nama | KM ganti oli | jarak</code>.", rows...)
+	return nil
+}
+
+func (b *Bot) recordKM(ctx context.Context, u store.User, vehicleID int64, km int, force bool) error {
+	v, err := b.Store.SetKM(ctx, u, vehicleID, km, force, b.Now())
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		b.say(ctx, u.TelegramID, "Kendaraan itu sudah dihapus.")
 		return nil
-	case errors.Is(err, store.ErrPast):
-		b.say(ctx, u.TelegramID, fmt.Sprintf("KM %s terakhir tercatat %s, jadi %s sepertinya keliru.\nKalau catatan lama yang salah, hapus lewat /kendaraan lalu catat ulang dengan /oli.", esc(v.Name), num(v.CurrentKM), num(km)))
+	case errors.Is(err, store.ErrOddKM):
+		b.say(ctx, u.TelegramID, fmt.Sprintf("KM %s terakhir tercatat %s, jadi %s sepertinya keliru. Kirim angka yang benar, atau tegaskan kalau memang segitu.", esc(v.Name), num(v.CurrentKM), num(km)),
+			[]telegram.Button{{Text: "Memang " + num(km), Data: fmt.Sprintf("kmf:%d:%d", v.ID, km)}})
 		return nil
 	case err != nil:
 		return err
@@ -285,5 +299,5 @@ func (b *Bot) recordKM(ctx context.Context, u store.User, vehicleID int64, km in
 }
 
 func vehicleButtons(v store.Vehicle) [][]telegram.Button {
-	return [][]telegram.Button{{{Text: "Sudah ganti oli", Data: fmt.Sprintf("oil:%d", v.ID)}}}
+	return [][]telegram.Button{{{Text: "Sudah ganti oli", Data: fmt.Sprintf("oil:%d:%d", v.ID, v.LastOilKM)}}}
 }

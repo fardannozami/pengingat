@@ -40,13 +40,20 @@ func num(n int) string {
 	return s
 }
 
+var kmArg = regexp.MustCompile(`(?i)^(?:(.*?)\s+)?([\d.,]+\s*(?:km)?)$`)
+
 func parseKM(s string) (int, bool) {
+	n, ok := parseNum(s)
+	return n, ok && n > 0
+}
+
+func parseNum(s string) (int, bool) {
 	m := kmText.FindStringSubmatch(strings.TrimSpace(s))
 	if m == nil {
 		return 0, false
 	}
 	n, err := strconv.Atoi(strings.NewReplacer(".", "", ",", "").Replace(m[1]))
-	return n, err == nil && n > 0 && n <= 5_000_000
+	return n, err == nil && n <= 5_000_000
 }
 
 func parseDate(s string) (string, bool) {

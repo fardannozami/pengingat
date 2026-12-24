@@ -30,13 +30,16 @@ func (b *Bot) onCommand(ctx context.Context, u store.User, m *telegram.Message, 
 	case "oli":
 		return b.addOil(ctx, u, arg)
 	case "km":
-		i := strings.LastIndex(arg, " ")
-		km, ok := parseKM(arg[i+1:])
+		p := kmArg.FindStringSubmatch(arg)
+		km, ok := 0, false
+		if p != nil {
+			km, ok = parseKM(p[2])
+		}
 		if !ok {
 			b.say(ctx, chat, "Formatnya: <code>/km Beat 13500</code>")
 			return nil
 		}
-		return b.kmFor(ctx, u, strings.TrimSpace(arg[:max(i, 0)]), km)
+		return b.kmFor(ctx, u, strings.TrimSpace(p[1]), km)
 	case "daftar":
 		return b.list(ctx, u, 0)
 	case "kendaraan":
@@ -45,11 +48,11 @@ func (b *Bot) onCommand(ctx context.Context, u store.User, m *telegram.Message, 
 			return err
 		}
 		if len(vs) == 0 {
-			return b.kmFor(ctx, u, "", 0)
+			return b.askVehicle(ctx, u, 0)
 		}
 		for _, v := range vs {
 			b.say(ctx, chat, vehicleText(v), []telegram.Button{
-				{Text: "Sudah ganti oli", Data: fmt.Sprintf("oil:%d", v.ID)}, {Text: "Hapus", Data: fmt.Sprintf("vdel:%d", v.ID)}})
+				{Text: "Sudah ganti oli", Data: fmt.Sprintf("oil:%d:%d", v.ID, v.LastOilKM)}, {Text: "Hapus", Data: fmt.Sprintf("vdel:%d", v.ID)}})
 		}
 	case "ai":
 		return b.cmdAI(ctx, u, m, arg)
@@ -103,7 +106,7 @@ func (b *Bot) addManual(ctx context.Context, u store.User, arg string) error {
 func (b *Bot) addOil(ctx context.Context, u store.User, arg string) error {
 	p := strings.Split(arg, "|")
 	if len(p) == 2 || len(p) == 3 {
-		km, ok := parseKM(p[1])
+		km, ok := parseNum(p[1]) // 0 sah untuk kendaraan baru
 		it := ai.Item{Kind: ai.KindOil, Title: p[0], KM: km}
 		if len(p) == 3 {
 			var ok2 bool
@@ -366,11 +369,15 @@ func (b *Bot) onButton(ctx context.Context, u store.User, q *telegram.Callback) 
 		}
 		edit("Dihapus: " + esc(r.Title))
 	case "oil":
-		v, err := b.Store.OilChanged(ctx, u, id, now)
+		v, err := b.Store.OilChanged(ctx, u, id, int(arg(2)), now)
 		if err != nil {
 			return "", err
 		}
 		edit("Ganti oli dicatat.\n\n" + vehicleText(v) + "\n\nKM-nya beda? Kirim <code>/oli " + esc(v.Name) + " | KM | " + strconv.Itoa(v.IntervalKM) + "</code>")
+	case "km", "kmf":
+		if km := arg(2); km > 0 && km <= 5_000_000 {
+			return "", b.recordKM(ctx, u, id, int(km), p[0] == "kmf")
+		}
 	case "vdel":
 		if err := b.Store.DeleteVehicle(ctx, u.ID, id); err != nil {
 			return "", err
