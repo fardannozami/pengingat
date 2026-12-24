@@ -178,9 +178,6 @@ func (b *Bot) list(ctx context.Context, u store.User, from int) error {
 func (b *Bot) cmdAI(ctx context.Context, u store.User, m *telegram.Message, arg string) error {
 	p, key, _ := strings.Cut(arg, " ")
 	p, key = strings.ToLower(p), strings.TrimSpace(key)
-	if kp := keyProvider(arg); kp != "" { // "/ai gsk_xxx" tanpa nama penyedia
-		return b.saveKey(ctx, u, m.ID, kp, arg)
-	}
 	if p == "hapus" {
 		if err := b.Store.SetAI(ctx, u.ID, "", nil); err != nil {
 			return err
@@ -348,9 +345,9 @@ func (b *Bot) onButton(ctx context.Context, u store.User, q *telegram.Callback) 
 		return n
 	}
 	id, now := arg(1), b.Now()
-	// callback_data bisa dipalsukan, jadi waktu di luar rentang wajar ditolak.
+	// callback_data bisa dipalsukan, jadi waktu di luar tahun 2000 sampai 2200 ditolak.
 	due := time.Unix(arg(2), 0)
-	if (p[0] == "done" || p[0] == "snz") && (due.Year() < 2000 || due.Year() > 2200) {
+	if (p[0] == "done" || p[0] == "snz") && (arg(2) < 946_684_800 || arg(2) > 7_258_118_400) {
 		return "", store.ErrNotFound
 	}
 	edit := func(html string) {

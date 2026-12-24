@@ -18,7 +18,9 @@ import (
 func (b *Bot) RunJobs(ctx context.Context) {
 	go loop(ctx, "notifikasi", 10*time.Second, b.Notify)
 	go loop(ctx, "cek KM", time.Minute, b.CheckVehicle)
-	go loop(ctx, "email", 5*time.Second, b.ProcessEmail)
+	for range 4 {
+		go loop(ctx, "email", 5*time.Second, b.ProcessEmail)
+	}
 	go loop(ctx, "bersih-bersih", time.Hour, func(ctx context.Context) (bool, error) { return false, b.Store.Cleanup(ctx) })
 	if b.Cal != nil {
 		go loop(ctx, "kalender", 10*time.Second, b.SyncCalendar)
@@ -137,6 +139,9 @@ func (b *Bot) ProcessEmail(ctx context.Context) (bool, error) {
 		return true, b.Store.RetryEmail(ctx, e.ID, time.Duration(e.Attempts)*time.Minute)
 	}
 	items := slices.DeleteFunc(res.Items, func(it ai.Item) bool { return it.Kind != ai.KindReminder })
+	for i := range items {
+		items[i].FromEmail()
+	}
 	if err := b.Store.EmailDone(ctx, e, u.ID, items, b.Now()); err != nil {
 		return true, err
 	}
@@ -158,7 +163,7 @@ func (b *Bot) SyncCalendar(ctx context.Context) (bool, error) {
 	}
 	tok, err := b.Box.Open(u.GoogleToken, label("google", u.ID))
 	if err != nil {
-		return true, err
+		return true, b.syncFailed(ctx, r, err)
 	}
 	if r.Status == "deleted" {
 		err = b.Cal.Delete(ctx, tok, u.GoogleCalendarID, r.ID)
@@ -170,11 +175,19 @@ func (b *Bot) SyncCalendar(ctx context.Context) (bool, error) {
 		b.say(ctx, u.TelegramID, "Google Calendar terputus karena aksesnya dicabut. Hubungkan lagi lewat /google. Pengingat di Telegram tetap jalan.")
 		return true, b.Store.ClearGoogle(ctx, u.ID)
 	case errors.Is(err, gcal.ErrNoCalendar): // kalendernya dihapus pengguna: buat ulang
-		return true, b.ConnectGoogle(ctx, u, tok)
+		if err := b.ConnectGoogle(ctx, u, tok); err != nil {
+			return true, b.syncFailed(ctx, r, err)
+		}
+		return true, nil
 	case err != nil:
-		return true, err // dicoba lagi 10 menit kemudian
+		return true, b.syncFailed(ctx, r, err)
 	}
 	return true, b.Store.MarkSynced(ctx, r)
+}
+
+func (b *Bot) syncFailed(ctx context.Context, r store.Reminder, err error) error {
+	slog.Warn("sinkronisasi kalender", "user", r.UserID, "err", err)
+	return b.Store.SyncFailed(ctx, r)
 }
 
 // HoldGoogle menyimpan token sementara sampai dikonfirmasi lewat /start.

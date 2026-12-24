@@ -178,8 +178,8 @@ func (b *Bot) onMessage(ctx context.Context, u store.User, m *telegram.Message) 
 		b.say(ctx, u.TelegramID, "Baru bisa membaca teks. Ketik pengingatnya, misalnya: <i>bayar listrik tiap tanggal 20</i>.")
 		return nil
 	}
-	if p := keyProvider(text); p != "" {
-		return b.saveKey(ctx, u, m.ID, p, text)
+	if p, key := findKey(text); key != "" {
+		return b.saveKey(ctx, u, m.ID, p, key)
 	}
 	if strings.HasPrefix(text, "/") {
 		cmd, arg := text, ""

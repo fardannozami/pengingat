@@ -153,7 +153,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 
 var (
 	// Hanya tautan resmi Google yang diteruskan; pengirim email bisa dipalsukan.
-	gmailLink = regexp.MustCompile(`https://(?:mail-settings|mail)\.google\.com/mail/[A-Za-z0-9%_\-./?=&\[\]]+`)
+	gmailLink = regexp.MustCompile(`https://(?:mail-settings|mail)\.google\.com/mail/vf-[A-Za-z0-9%_\-\[\]]+`)
 	gmailCode = regexp.MustCompile(`\b\d{8,10}\b`)
 )
 
@@ -181,9 +181,18 @@ func (s *Server) inbound(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil {
 		if strings.EqualFold(m.From, "forwarding-noreply@google.com") {
-			err = s.gmailConfirm(r.Context(), u, m.Subject+"\n"+m.Text)
+			var ok bool
+			if ok, err = s.Bot.Store.AllowConfirm(r.Context(), u.ID, trunc(clean(m.MessageID), 300)); ok {
+				err = s.gmailConfirm(r.Context(), u, m.Subject+"\n"+m.Text)
+			}
 		} else {
-			err = s.Bot.Store.QueueEmail(r.Context(), u.ID, trunc(m.MessageID, 300), trunc(clean(m.Subject), 200), trunc(clean(m.Text), 8000))
+			var full bool
+			full, err = s.Bot.Store.QueueEmail(r.Context(), u.ID, trunc(clean(m.MessageID), 300), trunc(clean(m.Subject), 200), trunc(clean(m.Text), 8000))
+			if full {
+				if _, e := s.Bot.TG.Send(r.Context(), u.TelegramID, "Batas 50 email per hari sudah tercapai, jadi email berikutnya hari ini tidak dibaca. Kalau bukan Anda yang meneruskannya, ganti alamat dengan <code>/email ganti</code>."); e != nil {
+					slog.Warn("kabar batas email", "err", e)
+				}
+			}
 		}
 	}
 	switch {

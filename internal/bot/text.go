@@ -94,17 +94,19 @@ func parseRepeat(s string) (schedule.Freq, int, bool) {
 	return f, n, n > 0
 }
 
-func keyProvider(s string) string {
-	if strings.ContainsAny(s, " \n") || len(s) < 30 {
-		return ""
+var keyText = regexp.MustCompile(`(?:gsk_|AIza|AQ\.)[A-Za-z0-9_\-]{25,}`)
+
+// findKey mencari API key di mana pun dalam pesan, supaya key tidak pernah
+// diteruskan ke AI sebagai teks biasa.
+func findKey(s string) (provider, key string) {
+	key = keyText.FindString(s)
+	switch {
+	case key == "":
+		return "", ""
+	case strings.HasPrefix(key, "gsk_"):
+		return "groq", key
 	}
-	if strings.HasPrefix(s, "gsk_") {
-		return "groq"
-	}
-	if strings.HasPrefix(s, "AIza") || strings.HasPrefix(s, "AQ.") {
-		return "gemini"
-	}
-	return ""
+	return "gemini", key
 }
 
 func leadLabel(leads []int, allDay bool) string {

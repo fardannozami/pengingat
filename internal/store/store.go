@@ -29,6 +29,8 @@ var (
 const (
 	maxReminders    = 500
 	maxVehicles     = 20
+	maxDrafts       = 300
+	maxConfirms     = 3 // konfirmasi penerusan Gmail per hari
 	maxEmailsPerDay = 50
 	maxKMJump       = 20_000 // di atas ini kemungkinan besar salah ketik
 )
@@ -206,6 +208,9 @@ func (s *Store) TakeState(ctx context.Context, state string) (User, error) {
 
 func (s *Store) AddDraft(ctx context.Context, userID int64, it ai.Item) (id int64, err error) {
 	err = s.db.QueryRow(ctx, `INSERT INTO drafts (user_id, item) VALUES ($1,$2) RETURNING id`, userID, it).Scan(&id)
+	if err == nil {
+		_, err = s.db.Exec(ctx, `DELETE FROM drafts WHERE user_id=$1 AND id<=(SELECT id FROM drafts WHERE user_id=$1 ORDER BY id DESC OFFSET $2 LIMIT 1)`, userID, maxDrafts)
+	}
 	return
 }
 
@@ -228,7 +233,6 @@ func (s *Store) EmailDone(ctx context.Context, e Email, userID int64, items []ai
 
 // SendDraft mengirim satu usulan email yang belum sampai ke pengguna.
 func (s *Store) SendDraft(ctx context.Context, now time.Time, send func(u User, id int64, it ai.Item, origin string) error) (found bool, err error) {
-	var sendErr error
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var u User
 		var id int64
@@ -245,14 +249,14 @@ func (s *Store) SendDraft(ctx context.Context, now time.Time, send func(u User, 
 		}
 		found = true
 		var next *time.Time
-		if sendErr = send(u, id, it, origin); sendErr != nil {
+		if send(u, id, it, origin) != nil {
 			t := now.Add(5 * time.Minute)
 			next = &t
 		}
 		_, e = tx.Exec(ctx, `UPDATE drafts SET send_after=$2 WHERE id=$1`, id, next)
 		return e
 	})
-	return found, errors.Join(err, sendErr)
+	return found, err // galat kirim sudah dicatat pengirimnya
 }
 
 // takeDraft menutup usulan sekali saja, jadi tombol yang ditekan dua kali aman.
@@ -388,7 +392,7 @@ func (s *Store) Reminder(ctx context.Context, userID, id int64) (Reminder, error
 }
 
 func (s *Store) DeleteReminder(ctx context.Context, userID, id int64) error {
-	return s.must(ctx, `UPDATE reminders SET status='deleted', cal_synced=false, cal_after=now(), snooze_until=NULL, snooze_due=NULL
+	return s.must(ctx, `UPDATE reminders SET status='deleted', title='', notes='', cal_synced=false, cal_after=now(), cal_tries=0, snooze_until=NULL, snooze_due=NULL
 		WHERE id=$1 AND user_id=$2 AND status<>'deleted'`, id, userID)
 }
 
@@ -632,25 +636,54 @@ type Email struct {
 
 // QueueEmail mengabaikan email ganda, kecuali yang dulu gagal, dan menolak bila
 // melewati batas harian.
-func (s *Store) QueueEmail(ctx context.Context, userID int64, messageID, subject, body string) error {
-	var n int
-	if err := s.db.QueryRow(ctx, `SELECT count(*) FROM emails WHERE user_id=$1 AND created_at>now()-interval '1 day'`, userID).Scan(&n); err != nil {
-		return err
-	}
-	if n >= maxEmailsPerDay {
-		return ErrLimit
-	}
-	_, err := s.db.Exec(ctx, `INSERT INTO emails (user_id,message_id,subject,body) VALUES ($1,$2,$3,$4)
-		ON CONFLICT (user_id,message_id) DO UPDATE SET subject=excluded.subject, body=excluded.body, status='queued', attempts=0, run_after=now(), created_at=now()
+// full bernilai true untuk email terakhir yang masih muat hari itu.
+func (s *Store) QueueEmail(ctx context.Context, userID int64, messageID, subject, body string) (full bool, err error) {
+	err = s.withQuota(ctx, userID, "status<>'confirm'", maxEmailsPerDay, func(tx pgx.Tx, n int) error {
+		t, err := tx.Exec(ctx, `INSERT INTO emails (user_id,message_id,subject,body) VALUES ($1,$2,$3,$4)
+		ON CONFLICT (user_id,message_id) DO UPDATE SET subject=excluded.subject, body=excluded.body, status='queued', attempts=0, run_after=now(), leased_until=NULL, created_at=now()
 		WHERE emails.status='failed'`, userID, messageID, subject, body)
-	return err
+		full = t.RowsAffected() > 0 && n+1 == maxEmailsPerDay
+		return err
+	})
+	return
 }
 
-// LeaseEmail menyewa satu email selama 5 menit; bila proses mati, email kembali ke antrean.
+// AllowConfirm membatasi dan menyaring ganda email konfirmasi penerusan Gmail.
+func (s *Store) AllowConfirm(ctx context.Context, userID int64, messageID string) (ok bool, err error) {
+	err = s.withQuota(ctx, userID, "status='confirm'", maxConfirms, func(tx pgx.Tx, _ int) error {
+		t, err := tx.Exec(ctx, `INSERT INTO emails (user_id,message_id,subject,body,status) VALUES ($1,$2,'','','confirm') ON CONFLICT DO NOTHING`, userID, "gmail:"+messageID)
+		ok = t.RowsAffected() > 0
+		return err
+	})
+	return
+}
+
+// withQuota menghitung dan menyisipkan sambil mengunci baris pengguna, jadi
+// kiriman paralel tidak bisa menembus batas.
+func (s *Store) withQuota(ctx context.Context, userID int64, where string, limit int, insert func(pgx.Tx, int) error) error {
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM users WHERE id=$1 FOR UPDATE`, userID); err != nil {
+			return err
+		}
+		var n int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM emails WHERE user_id=$1 AND created_at>now()-interval '1 day' AND `+where, userID).Scan(&n); err != nil {
+			return err
+		}
+		if n >= limit {
+			return ErrLimit
+		}
+		return insert(tx, n)
+	})
+}
+
+// LeaseEmail menyewa satu email selama 5 menit; bila proses mati, email kembali ke
+// antrean. Tiap pengguna hanya diproses satu email pada satu waktu.
 func (s *Store) LeaseEmail(ctx context.Context) (e Email, u User, err error) {
 	var uid int64
-	err = notFound(s.db.QueryRow(ctx, `UPDATE emails SET attempts=attempts+1, run_after=now()+interval '5 minutes' WHERE id=(
-		SELECT id FROM emails WHERE status='queued' AND run_after<=now() ORDER BY run_after LIMIT 1 FOR UPDATE SKIP LOCKED)
+	err = notFound(s.db.QueryRow(ctx, `UPDATE emails SET attempts=attempts+1, run_after=now()+interval '5 minutes', leased_until=now()+interval '5 minutes' WHERE id=(
+		SELECT e.id FROM emails e WHERE status='queued' AND run_after<=now()
+			AND NOT EXISTS (SELECT 1 FROM emails b WHERE b.user_id=e.user_id AND b.status='queued' AND b.leased_until>now())
+		ORDER BY run_after LIMIT 1 FOR UPDATE SKIP LOCKED)
 		RETURNING id, user_id, subject, body, attempts, created_at`).Scan(&e.ID, &uid, &e.Subject, &e.Body, &e.Attempts, &e.CreatedAt))
 	if err == nil {
 		u, err = s.User(ctx, uid)
@@ -663,12 +696,12 @@ func (s *Store) FinishEmail(ctx context.Context, id int64, status string) error 
 }
 
 func (s *Store) RetryEmail(ctx context.Context, id int64, wait time.Duration) error {
-	return s.must(ctx, `UPDATE emails SET run_after=$2 WHERE id=$1`, id, time.Now().Add(wait))
+	return s.must(ctx, `UPDATE emails SET run_after=$2, leased_until=NULL WHERE id=$1`, id, time.Now().Add(wait))
 }
 
 // DeferEmail menunggu kuota AI pulih tanpa menghitungnya sebagai percobaan gagal.
 func (s *Store) DeferEmail(ctx context.Context, id int64) error {
-	return s.must(ctx, `UPDATE emails SET run_after=now()+interval '1 hour', attempts=attempts-1 WHERE id=$1`, id)
+	return s.must(ctx, `UPDATE emails SET run_after=now()+interval '1 hour', attempts=attempts-1, leased_until=NULL WHERE id=$1`, id)
 }
 
 // ---- Sinkronisasi kalender ----
@@ -687,7 +720,19 @@ func (s *Store) LeaseSync(ctx context.Context) (r Reminder, u User, err error) {
 
 // MarkSynced hanya berlaku bila status tidak berubah selama sinkronisasi berjalan.
 func (s *Store) MarkSynced(ctx context.Context, r Reminder) error {
-	_, err := s.db.Exec(ctx, `UPDATE reminders SET cal_synced=true WHERE id=$1 AND (status='deleted')=$2`, r.ID, r.Status == "deleted")
+	_, err := s.db.Exec(ctx, `UPDATE reminders SET cal_synced=true, cal_tries=0 WHERE id=$1 AND (status='deleted')=$2`, r.ID, r.Status == "deleted")
+	return err
+}
+
+// SyncFailed menunda semua sinkronisasi pengguna itu dengan jeda yang terus
+// berlipat, supaya akun bermasalah tidak menyita giliran pengguna lain.
+func (s *Store) SyncFailed(ctx context.Context, r Reminder) error {
+	_, err := s.db.Exec(ctx, `WITH t AS (UPDATE reminders SET cal_tries=least(cal_tries+1, 8) WHERE id=$1 RETURNING cal_tries)
+		UPDATE reminders r SET cal_after=greatest(r.cal_after, now()+interval '5 minutes'*power(2, t.cal_tries)) FROM t
+		WHERE r.user_id=$2 AND NOT r.cal_synced AND r.id<>$1`, r.ID, r.UserID)
+	if err == nil {
+		_, err = s.db.Exec(ctx, `UPDATE reminders SET cal_after=now()+interval '5 minutes'*power(2, cal_tries) WHERE id=$1`, r.ID)
+	}
 	return err
 }
 
@@ -697,6 +742,7 @@ func (s *Store) Cleanup(ctx context.Context) error {
 		`DELETE FROM oauth_states WHERE expires_at<now()`,
 		`DELETE FROM drafts WHERE created_at<now()-interval '30 days'`,
 		`DELETE FROM emails WHERE created_at<now()-interval '30 days'`,
+		`DELETE FROM reminders WHERE status='done' AND freq='once' AND anchor<now()-interval '90 days'`,
 		`DELETE FROM prompts WHERE created_at<now()-interval '90 days'`,
 		`DELETE FROM reminders r USING users u WHERE u.id=r.user_id AND r.status='deleted' AND (r.cal_synced OR u.google_token IS NULL) AND r.created_at<now()-interval '1 day'`,
 	} {

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/fardannozami/pengingat/internal/schedule"
 )
@@ -58,8 +59,35 @@ type Item struct {
 	IntervalKM int           `json:"interval_km,omitempty"`
 }
 
+var urlText = regexp.MustCompile(`(?i)\b(?:https?://|www\.)\S+|\b[\w.-]+\.[a-z]{2,}/\S*`)
+
+// FromEmail menandai asal usulan dan membuang tautan, karena penulis email
+// bisa siapa saja.
+func (i *Item) FromEmail() {
+	if t := clip(urlText.ReplaceAllString(i.Title, ""), 120); t != "" {
+		i.Title = t
+	} else {
+		i.Title = "Pengingat"
+	}
+	i.Notes = strings.TrimSpace(clip(urlText.ReplaceAllString(i.Notes, ""), 300) + " (dari email)")
+}
+
+// oneLine meratakan spasi serta membuang karakter kontrol dan pembalik arah
+// teks, supaya judul tidak bisa memalsukan tata letak pesan.
+func oneLine(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+			return -1
+		}
+		return r
+	}, s)
+	return strings.Join(strings.Fields(s), " ")
+}
+
 func clip(s string, n int) string {
-	s = strings.ReplaceAll(s, "\x00", "") // ditolak PostgreSQL
 	if r := []rune(strings.TrimSpace(s)); len(r) > n {
 		return string(r[:n])
 	} else {
@@ -69,7 +97,7 @@ func clip(s string, n int) string {
 
 // Normalize memvalidasi keluaran model; model dan email tidak boleh dipercaya.
 func (i *Item) Normalize() error {
-	i.Title, i.Notes = clip(i.Title, 120), clip(i.Notes, 300)
+	i.Title, i.Notes = clip(oneLine(i.Title), 120), clip(oneLine(i.Notes), 300)
 	switch i.Kind {
 	case KindReminder:
 		if i.Title == "" {
@@ -280,6 +308,7 @@ func (c *Client) chat(ctx context.Context, provider, key, system, user string) (
 	}
 	body := map[string]any{"model": p.Model, "messages": []map[string]string{
 		{"role": "system", "content": system}, {"role": "user", "content": user}}}
+	body["max_tokens"] = 4000
 	if provider == "groq" {
 		body["response_format"] = map[string]string{"type": "json_object"}
 	}

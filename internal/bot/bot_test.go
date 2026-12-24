@@ -66,6 +66,7 @@ type env struct {
 	tgCode int
 	now    time.Time
 	msg    int64
+	exec   func(string)
 }
 
 func setup(t *testing.T) *env {
@@ -97,7 +98,11 @@ func setup(t *testing.T) *env {
 		conn.Close(ctx)
 	})
 
-	e := &env{T: t, aiCode: 200, msg: 1000, now: time.Date(2026, 12, 25, 3, 0, 0, 0, time.UTC)} // 10.00 WIB
+	e := &env{T: t, exec: func(q string) {
+		if _, err := conn.Exec(ctx, "SET search_path="+schema+"; "+q); err != nil {
+			t.Fatal(err)
+		}
+	}, aiCode: 200, msg: 1000, now: time.Date(2026, 12, 25, 3, 0, 0, 0, time.UTC)} // 10.00 WIB
 	srv := httptest.NewServer(http.HandlerFunc(e.fake))
 	t.Cleanup(srv.Close)
 	box, _ := secret.New(base64.StdEncoding.EncodeToString(make([]byte, 32)))
@@ -380,6 +385,19 @@ func (e *env) get(path string) *httptest.ResponseRecorder {
 	return w
 }
 
+// finishGoogle menjalankan callback lalu konfirmasi di Telegram.
+func (e *env) finishGoogle(state string) {
+	e.Helper()
+	w := e.get("/google/callback?code=c&state=" + state)
+	_, code, ok := strings.Cut(w.Body.String(), "?start=")
+	if w.Code != 200 || !ok {
+		e.Fatal(w.Code, w.Body)
+	}
+	code, _, _ = strings.Cut(code, `"`)
+	e.send("/start " + code)
+	e.has(e.last("sendMessage"), "Google Calendar terhubung")
+}
+
 func TestGoogle(t *testing.T) {
 	e := setup(t)
 	e.send("/tambah Kas | 31-01-2027 | bulanan")
@@ -390,9 +408,7 @@ func TestGoogle(t *testing.T) {
 	if w := e.get("/google/connect?state=" + state); w.Code != 200 || !strings.Contains(w.Body.String(), "Budi &lt;b&gt;") || !strings.Contains(w.Body.String(), "accounts.google.com") {
 		t.Fatal(w.Code, w.Body)
 	}
-	if w := e.get("/google/callback?code=c&state=" + state); w.Code != 200 || !strings.Contains(w.Body.String(), "terhubung") {
-		t.Fatal(w.Code, w.Body)
-	}
+	e.finishGoogle(state)
 	if w := e.get("/google/callback?code=c&state=" + state); w.Code != 400 {
 		t.Fatal("state harus sekali pakai", w.Code)
 	}
