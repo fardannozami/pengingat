@@ -29,7 +29,7 @@ Selama aplikasi berstatus Testing, Google membatasi pengguna uji dan masa berlak
 
 ### Email
 
-Butuh domain di Cloudflare dengan Email Routing aktif. Pakai subdomain tersendiri, misalnya `in.contoh.id`.
+Butuh domain di Cloudflare dengan Email Routing aktif. Pakai domain tersendiri: catch-all Cloudflare tidak berlaku untuk subdomain, dan Email Routing mengambil alih MX domain itu.
 
 ```bash
 cd deploy/email-worker
@@ -39,7 +39,7 @@ npx wrangler secret put WEBHOOK_SECRET   # sama dengan EMAIL_WEBHOOK_SECRET
 npm run deploy
 ```
 
-Arahkan catch-all Email Routing ke worker tersebut, lalu isi `EMAIL_DOMAIN`.
+Arahkan catch-all Email Routing ke worker tersebut, lalu isi `EMAIL_DOMAIN` dengan domain itu.
 
 Inbox Gmail sengaja tidak dibaca langsung. Izin itu termasuk *restricted* dan mewajibkan audit keamanan bila datanya lewat server.
 

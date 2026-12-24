@@ -53,7 +53,7 @@ h1, h2 { text-wrap: balance; }
 }
 .brand { font-weight: 700; margin-bottom: 2.5rem; }
 .hero h1 {
-  font-size: clamp(2.25rem, 5vw, 3.75rem);
+  font-size: clamp(2.25rem, 4.4vw, 3.25rem);
   line-height: 1.04;
   font-weight: 780;
   font-stretch: 88%;
