@@ -18,6 +18,9 @@ func (b *Bot) onCommand(ctx context.Context, u store.User, m *telegram.Message, 
 	chat := u.TelegramID
 	switch cmd {
 	case "start":
+		if code, ok := strings.CutPrefix(arg, "g_"); ok {
+			return b.finishGoogle(ctx, u, code)
+		}
 		s := "Halo, " + esc(u.Name) + ". Saya mengingatkan hal yang gampang lupa: SIM, pajak, listrik, janji, dan ganti oli.\n\n" + helpText
 		if len(u.AIKey) == 0 {
 			s += "\n\n<b>Langkah pertama:</b> pasang API key gratis lewat /ai."
@@ -230,6 +233,28 @@ func (b *Bot) saveKey(ctx context.Context, u store.User, msg int64, provider, ke
 	return nil
 }
 
+func (b *Bot) finishGoogle(ctx context.Context, u store.User, code string) error {
+	sealed, err := b.Store.TakeGoogle(ctx, u.ID, code)
+	if errors.Is(err, store.ErrNotFound) || b.Cal == nil {
+		b.say(ctx, u.TelegramID, "Tautan itu kedaluwarsa atau diminta oleh akun Telegram lain, jadi kalender tidak dihubungkan. Kirim /google untuk mulai dari akun ini.")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	tok, err := b.Box.Open(sealed, label("google", u.ID))
+	if err == nil {
+		err = b.ConnectGoogle(ctx, u, tok)
+	}
+	if err != nil {
+		slog.Error("hubungkan Google", "user", u.ID, "err", err)
+		b.say(ctx, u.TelegramID, "Google Calendar gagal dihubungkan. Kirim /google untuk mencoba lagi.")
+		return nil
+	}
+	b.say(ctx, u.TelegramID, "Google Calendar terhubung. Semua pengingat disalin ke kalender <b>Pengingat</b>.")
+	return nil
+}
+
 func (b *Bot) cmdGoogle(ctx context.Context, u store.User) error {
 	if b.Cal == nil {
 		b.say(ctx, u.TelegramID, "Google Calendar belum diaktifkan di server ini.")
@@ -414,17 +439,17 @@ func (b *Bot) onButton(ctx context.Context, u store.User, q *telegram.Callback) 
 		}
 		edit("Kendaraan dihapus.")
 	case "goff":
-		b.revokeGoogle(ctx, u)
+		note := b.revokeGoogle(ctx, u)
 		if err := b.Store.ClearGoogle(ctx, u.ID); err != nil {
 			return "", err
 		}
-		edit("Google Calendar diputuskan. Kalender yang sudah ada tidak dihapus.")
+		edit("Google Calendar diputuskan. Kalender yang sudah ada tidak dihapus." + note)
 	case "wipe":
-		b.revokeGoogle(ctx, u)
+		note := b.revokeGoogle(ctx, u)
 		if err := b.Store.DeleteUser(ctx, u.ID); err != nil {
 			return "", err
 		}
-		edit("Semua data Anda sudah dihapus. Kirim /start kalau ingin mulai lagi.")
+		edit("Semua data Anda sudah dihapus. Kirim /start kalau ingin mulai lagi." + note)
 	case "close":
 		if err := b.TG.Delete(ctx, u.TelegramID, q.Message.ID); err != nil {
 			edit("Ditutup.")
@@ -433,9 +458,10 @@ func (b *Bot) onButton(ctx context.Context, u store.User, q *telegram.Callback) 
 	return "", nil
 }
 
-func (b *Bot) revokeGoogle(ctx context.Context, u store.User) {
+// revokeGoogle mengembalikan petunjuk tambahan bila pencabutan otomatis gagal.
+func (b *Bot) revokeGoogle(ctx context.Context, u store.User) string {
 	if b.Cal == nil || len(u.GoogleToken) == 0 {
-		return
+		return ""
 	}
 	t, err := b.Box.Open(u.GoogleToken, label("google", u.ID))
 	if err == nil {
@@ -443,5 +469,7 @@ func (b *Bot) revokeGoogle(ctx context.Context, u store.User) {
 	}
 	if err != nil {
 		slog.Warn("cabut akses Google", "user", u.ID, "err", err)
+		return "\n\nToken sudah dihapus dari server, tetapi Google belum mengonfirmasi pencabutannya. Cabut sendiri di https://myaccount.google.com/permissions"
 	}
+	return ""
 }

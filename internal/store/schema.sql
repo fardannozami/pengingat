@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS reminders (
   snooze_until timestamptz,
   cal_synced   boolean NOT NULL DEFAULT false,
   cal_after    timestamptz NOT NULL DEFAULT now(),
+  cal_tries    int NOT NULL DEFAULT 0,
   created_at   timestamptz NOT NULL DEFAULT now(),
   CHECK (isfinite(anchor) AND isfinite(done_through) AND isfinite(next_due) AND isfinite(next_notify) AND isfinite(snooze_due) AND isfinite(snooze_until))
 );
@@ -81,6 +82,7 @@ CREATE TABLE IF NOT EXISTS emails (
   status     text NOT NULL DEFAULT 'queued', -- queued | done | failed
   attempts   int NOT NULL DEFAULT 0,
   run_after  timestamptz NOT NULL DEFAULT now(),
+  leased_until timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (user_id, message_id)
 );
@@ -88,5 +90,6 @@ CREATE TABLE IF NOT EXISTS emails (
 CREATE TABLE IF NOT EXISTS oauth_states (
   state      text PRIMARY KEY,
   user_id    bigint NOT NULL REFERENCES users ON DELETE CASCADE,
-  expires_at timestamptz NOT NULL
+  expires_at timestamptz NOT NULL,
+  token      bytea -- terisi bila izin Google sudah diberikan dan menunggu konfirmasi di Telegram
 );

@@ -131,8 +131,9 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	refresh, err := s.Bot.Cal.Exchange(r.Context(), q.Get("code"))
+	code := ""
 	if err == nil {
-		err = s.Bot.ConnectGoogle(r.Context(), u, refresh)
+		code, err = s.Bot.HoldGoogle(r.Context(), u, refresh)
 	}
 	if errors.Is(err, gcal.ErrScope) {
 		s.message(w, 400, "Izin kalender belum dicentang", "Kirim /google di bot, lalu centang izin kalender di halaman Google.")
@@ -143,10 +144,11 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		s.message(w, 502, "Google Calendar gagal dihubungkan", "Kirim /google di bot untuk mencoba lagi.")
 		return
 	}
-	if _, err := s.Bot.TG.Send(r.Context(), u.TelegramID, "Google Calendar terhubung. Semua pengingat disalin ke kalender <b>Pengingat</b>."); err != nil {
-		slog.Warn("kabar terhubung", "err", err)
-	}
-	s.message(w, 200, "Google Calendar terhubung", "Pengingat Anda sedang disalin ke kalender bernama Pengingat. Halaman ini boleh ditutup.")
+	// Penyerang bisa mengirim tautan izinnya ke orang lain. Kode ini hanya muncul di
+	// browser yang memberi izin dan hanya berlaku untuk akun Telegram yang meminta.
+	s.render(w, 200, "message", map[string]any{"Title": "Satu langkah lagi", "Button": "Selesaikan di Telegram",
+		"Body": "Buka Telegram dan tekan Mulai untuk menghubungkan kalender ini. Kalau Anda tidak meminta ini lewat bot Pengingat, tutup halaman ini.",
+		"Link": "https://t.me/" + s.BotUsername + "?start=g_" + code})
 }
 
 var (

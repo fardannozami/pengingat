@@ -72,6 +72,10 @@ func (c *Client) Revoke(ctx context.Context, refresh string) error {
 		return err
 	}
 	res.Body.Close()
+	// 400 berarti token memang sudah tidak berlaku.
+	if res.StatusCode != 200 && res.StatusCode != 400 {
+		return fmt.Errorf("pencabutan akses Google membalas HTTP %d", res.StatusCode)
+	}
 	return nil
 }
 

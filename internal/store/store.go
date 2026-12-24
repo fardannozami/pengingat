@@ -150,7 +150,7 @@ func (s *Store) SetGoogle(ctx context.Context, id int64, token []byte, calendarI
 		if old == calendarID {
 			return nil
 		}
-		_, err := tx.Exec(ctx, `UPDATE reminders SET cal_synced=(status='deleted'), cal_after=now() WHERE user_id=$1`, id)
+		_, err := tx.Exec(ctx, `UPDATE reminders SET cal_synced=(status='deleted'), cal_after=now(), cal_tries=0 WHERE user_id=$1`, id)
 		return err
 	})
 }
@@ -161,18 +161,44 @@ func (s *Store) ClearGoogle(ctx context.Context, id int64) error {
 }
 
 func (s *Store) NewState(ctx context.Context, userID int64) (string, error) {
+	return s.newState(ctx, userID, nil)
+}
+
+// newState mengganti tautan lama milik pengguna, jadi jumlahnya selalu terbatas.
+func (s *Store) newState(ctx context.Context, userID int64, token []byte) (string, error) {
 	st := secret.Token(24)
-	_, err := s.db.Exec(ctx, `INSERT INTO oauth_states VALUES ($1,$2,now()+interval '15 minutes')`, st, userID)
-	return st, err
+	return st, pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM oauth_states WHERE user_id=$1`, userID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO oauth_states VALUES ($1,$2,now()+interval '15 minutes',$3)`, st, userID, token)
+		return err
+	})
+}
+
+// HoldGoogle menahan token sampai pemilik browser membuktikan akun Telegramnya.
+func (s *Store) HoldGoogle(ctx context.Context, userID int64, token []byte) (string, error) {
+	return s.newState(ctx, userID, token)
+}
+
+// TakeGoogle mengambil token yang ditahan. Kode milik akun lain ikut hangus dan
+// menghasilkan ErrNotFound.
+func (s *Store) TakeGoogle(ctx context.Context, userID int64, code string) (token []byte, err error) {
+	var owner int64
+	err = notFound(s.db.QueryRow(ctx, `DELETE FROM oauth_states WHERE state=$1 AND token IS NOT NULL AND expires_at>now() RETURNING user_id, token`, code).Scan(&owner, &token))
+	if err == nil && owner != userID {
+		return nil, ErrNotFound
+	}
+	return
 }
 
 func (s *Store) StateUser(ctx context.Context, state string) (User, error) {
-	return scanUser(s.db.QueryRow(ctx, `SELECT `+userCols+` FROM oauth_states o JOIN users u ON u.id=o.user_id WHERE o.state=$1 AND o.expires_at>now()`, state))
+	return scanUser(s.db.QueryRow(ctx, `SELECT `+userCols+` FROM oauth_states o JOIN users u ON u.id=o.user_id WHERE o.state=$1 AND o.token IS NULL AND o.expires_at>now()`, state))
 }
 
 // TakeState memakai state tepat satu kali.
 func (s *Store) TakeState(ctx context.Context, state string) (User, error) {
-	return scanUser(s.db.QueryRow(ctx, `WITH o AS (DELETE FROM oauth_states WHERE state=$1 AND expires_at>now() RETURNING user_id)
+	return scanUser(s.db.QueryRow(ctx, `WITH o AS (DELETE FROM oauth_states WHERE state=$1 AND token IS NULL AND expires_at>now() RETURNING user_id)
 		SELECT `+userCols+` FROM o JOIN users u ON u.id=o.user_id`, state))
 }
 

@@ -177,6 +177,11 @@ func (b *Bot) SyncCalendar(ctx context.Context) (bool, error) {
 	return true, b.Store.MarkSynced(ctx, r)
 }
 
+// HoldGoogle menyimpan token sementara sampai dikonfirmasi lewat /start.
+func (b *Bot) HoldGoogle(ctx context.Context, u store.User, refresh string) (string, error) {
+	return b.Store.HoldGoogle(ctx, u.ID, b.Box.Seal(refresh, label("google", u.ID)))
+}
+
 // ConnectGoogle memastikan kalender tersedia lalu menyimpan token terenkripsi.
 func (b *Bot) ConnectGoogle(ctx context.Context, u store.User, refresh string) error {
 	cal, err := b.Cal.EnsureCalendar(ctx, refresh, u.GoogleCalendarID, u.TZ)
