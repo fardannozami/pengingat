@@ -51,39 +51,55 @@ func loop(ctx context.Context, name string, every time.Duration, step func(conte
 	}
 }
 
-func (b *Bot) checkBlocked(ctx context.Context, u store.User, err error) error {
+// delivery mencatat hasil kirim di dalam transaksi. Penandaan blokir ditunda
+// sampai transaksinya selesai agar tidak saling mengunci dengan hapus akun.
+type delivery struct{ blocked int64 }
+
+func (d *delivery) check(u store.User, err error) error {
 	if err != nil {
 		slog.Warn("pesan terjadwal gagal dikirim", "user", u.ID, "err", err)
-	}
-	if telegram.Blocked(err) {
-		if e := b.Store.SetBlocked(ctx, u.ID); e != nil {
-			slog.Error("tandai diblokir", "err", e)
+		if telegram.Blocked(err) {
+			d.blocked = u.ID
 		}
 	}
 	return err
 }
 
+func (d *delivery) finish(ctx context.Context, b *Bot) {
+	if d.blocked != 0 {
+		if err := b.Store.SetBlocked(ctx, d.blocked); err != nil && !errors.Is(err, store.ErrNotFound) {
+			slog.Error("tandai diblokir", "err", err)
+		}
+	}
+}
+
 func (b *Bot) Notify(ctx context.Context) (bool, error) {
 	now := b.Now()
+	var d delivery
+	defer func() { d.finish(ctx, b) }()
 	return b.Store.NotifyOne(ctx, now, func(u store.User, r store.Reminder, due time.Time) error {
 		ref := fmt.Sprintf("%d:%d", r.ID, due.Unix())
 		_, err := b.TG.Send(ctx, u.TelegramID, notifyText(r, due, now, u.TZ), []telegram.Button{
 			{Text: "Selesai", Data: "done:" + ref}, {Text: "1 jam lagi", Data: "snz:" + ref + ":0"}, {Text: "Besok", Data: "snz:" + ref + ":1"}})
-		return b.checkBlocked(ctx, u, err)
+		return d.check(u, err)
 	})
 }
 
 func (b *Bot) CheckVehicle(ctx context.Context) (bool, error) {
+	var d delivery
+	defer func() { d.finish(ctx, b) }()
 	return b.Store.CheckOne(ctx, b.Now(), func(u store.User, v store.Vehicle) (int64, error) {
 		id, err := b.TG.Ask(ctx, u.TelegramID, fmt.Sprintf("Sekarang <b>%s</b> sudah KM berapa?\nTerakhir ganti oli di KM %s, berikutnya di KM %s.",
 			esc(v.Name), num(v.LastOilKM), num(v.LastOilKM+v.IntervalKM)), "KM sekarang, misalnya "+num(v.CurrentKM+500))
-		return id, b.checkBlocked(ctx, u, err)
+		return id, d.check(u, err)
 	})
 }
 
 func (b *Bot) sendDraft(ctx context.Context) (bool, error) {
+	var d delivery
+	defer func() { d.finish(ctx, b) }()
 	return b.Store.SendDraft(ctx, b.Now(), func(u store.User, id int64, it ai.Item, origin string) error {
-		return b.checkBlocked(ctx, u, b.askDraft(ctx, u, id, it, origin))
+		return d.check(u, b.askDraft(ctx, u, id, it, origin))
 	})
 }
 

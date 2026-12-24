@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -43,25 +44,69 @@ var Commands = [][2]string{
 	{"hapusakun", "Hapus semua data"},
 }
 
-const shards = 32
+const (
+	maxParallel = 64 // pembaruan yang ditangani bersamaan
+	maxPending  = 20 // antrean per pengguna
+)
 
-// Run membaca pembaruan Telegram. Pesan satu chat diproses berurutan, sedangkan
-// chat lain tidak ikut menunggu panggilan AI yang lambat.
-func (b *Bot) Run(ctx context.Context) {
-	var queues [shards]chan telegram.Update
-	for i := range queues {
-		queues[i] = make(chan telegram.Update, 64)
-		go func() {
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case u := <-queues[i]:
-					b.safeHandle(ctx, u)
-				}
-			}
-		}()
+// dispatcher menangani pesan tiap pengguna secara berurutan, dalam antrean
+// sendiri yang dibatasi, supaya satu pengguna tidak bisa menahan yang lain.
+type dispatcher struct {
+	mu      sync.Mutex
+	pending map[int64][]telegram.Update
+	dropped map[int64]int
+	slots   chan struct{}
+	handle  func(telegram.Update)
+	flooded func(user int64, dropped int)
+}
+
+func (d *dispatcher) add(user int64, u telegram.Update) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	q, active := d.pending[user]
+	if len(q) >= maxPending {
+		d.dropped[user]++
+		return
 	}
+	d.pending[user] = append(q, u)
+	if !active {
+		go d.drain(user)
+	}
+}
+
+func (d *dispatcher) drain(user int64) {
+	for {
+		d.mu.Lock()
+		q := d.pending[user]
+		if len(q) == 0 {
+			n := d.dropped[user]
+			delete(d.pending, user)
+			delete(d.dropped, user)
+			d.mu.Unlock()
+			if n > 0 {
+				d.flooded(user, n)
+			}
+			return
+		}
+		d.pending[user] = q[1:]
+		d.mu.Unlock()
+		d.slots <- struct{}{}
+		d.handle(q[0])
+		<-d.slots
+	}
+}
+
+// Run membaca pembaruan Telegram sampai ctx selesai.
+func (b *Bot) Run(ctx context.Context) {
+	d := &dispatcher{pending: map[int64][]telegram.Update{}, dropped: map[int64]int{}, slots: make(chan struct{}, maxParallel),
+		handle: func(u telegram.Update) {
+			if ctx.Err() == nil {
+				b.safeHandle(ctx, u)
+			}
+		},
+		flooded: func(user int64, n int) {
+			b.say(ctx, user, fmt.Sprintf("Terlalu banyak pesan sekaligus, %d pesan terakhir tidak dibaca. Kirim lagi sedikit demi sedikit.", n))
+		}}
 	var offset int64
 	for ctx.Err() == nil {
 		ups, err := b.TG.Updates(ctx, offset)
@@ -74,15 +119,10 @@ func (b *Bot) Run(ctx context.Context) {
 		}
 		for _, u := range ups {
 			offset = u.ID + 1
-			var from int64
-			if u.Message != nil && u.Message.From != nil {
-				from = u.Message.From.ID
+			if u.Message != nil && u.Message.From != nil && u.Message.Chat.Type == "private" {
+				d.add(u.Message.From.ID, u)
 			} else if u.Callback != nil {
-				from = u.Callback.From.ID
-			}
-			select {
-			case queues[uint64(from)%shards] <- u:
-			case <-ctx.Done():
+				d.add(u.Callback.From.ID, u)
 			}
 		}
 	}

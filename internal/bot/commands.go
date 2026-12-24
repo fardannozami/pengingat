@@ -323,6 +323,11 @@ func (b *Bot) onButton(ctx context.Context, u store.User, q *telegram.Callback) 
 		return n
 	}
 	id, now := arg(1), b.Now()
+	// callback_data bisa dipalsukan, jadi waktu di luar rentang wajar ditolak.
+	due := time.Unix(arg(2), 0)
+	if (p[0] == "done" || p[0] == "snz") && (due.Year() < 2000 || due.Year() > 2200) {
+		return "", store.ErrNotFound
+	}
 	edit := func(html string) {
 		if err := b.TG.Edit(ctx, u.TelegramID, q.Message.ID, html); err != nil {
 			slog.Warn("ubah pesan", "err", err)
@@ -353,7 +358,7 @@ func (b *Bot) onButton(ctx context.Context, u store.User, q *telegram.Callback) 
 		}
 		edit("Tidak disimpan: " + esc(it.Title))
 	case "done":
-		r, err := b.Store.Complete(ctx, u.ID, id, time.Unix(arg(2), 0), now)
+		r, err := b.Store.Complete(ctx, u.ID, id, due, now)
 		if err != nil {
 			return "", err
 		}
@@ -363,7 +368,7 @@ func (b *Bot) onButton(ctx context.Context, u store.User, q *telegram.Callback) 
 		}
 		edit(s)
 	case "snz":
-		until, due := now.Add(time.Hour), time.Unix(arg(2), 0)
+		until := now.Add(time.Hour)
 		if arg(3) == 1 {
 			l := now.In(u.Loc())
 			until = time.Date(l.Year(), l.Month(), l.Day()+1, 8, 0, 0, 0, l.Location())

@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS reminders (
   snooze_until timestamptz,
   cal_synced   boolean NOT NULL DEFAULT false,
   cal_after    timestamptz NOT NULL DEFAULT now(),
-  created_at   timestamptz NOT NULL DEFAULT now()
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  CHECK (isfinite(anchor) AND isfinite(done_through) AND isfinite(next_due) AND isfinite(next_notify) AND isfinite(snooze_due) AND isfinite(snooze_until))
 );
 CREATE INDEX IF NOT EXISTS reminders_notify ON reminders (next_notify) WHERE status = 'active';
 CREATE INDEX IF NOT EXISTS reminders_snooze ON reminders (snooze_until) WHERE snooze_until IS NOT NULL;

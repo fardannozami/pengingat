@@ -407,13 +407,22 @@ func saveSchedule(ctx context.Context, tx pgx.Tx, r *Reminder) error {
 // memajukan jadwal. Baris terkunci selama pengiriman, jadi aman untuk banyak instance.
 // Bila send gagal, dicoba lagi 2 menit kemudian.
 func (s *Store) NotifyOne(ctx context.Context, now time.Time, send func(User, Reminder, time.Time) error) (found bool, err error) {
+	var id int64
+	defer func() {
+		// Satu baris bermasalah tidak boleh menahan antrean pengguna lain.
+		if err != nil && id != 0 {
+			_, e := s.db.Exec(context.WithoutCancel(ctx), `UPDATE reminders SET
+				next_notify=CASE WHEN next_notify<=$2 THEN $3 ELSE next_notify END,
+				snooze_until=CASE WHEN snooze_until<=$2 THEN $3 ELSE snooze_until END WHERE id=$1`, id, now, now.Add(time.Hour))
+			err = errors.Join(err, e)
+		}
+	}()
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var r Reminder
 		var u User
-		e := tx.QueryRow(ctx, `SELECT `+remCols+`, u.id, u.telegram_id, u.tz FROM reminders r JOIN users u ON u.id=r.user_id
+		e := tx.QueryRow(ctx, `SELECT r.id FROM reminders r JOIN users u ON u.id=r.user_id
 			WHERE r.status='active' AND NOT u.blocked AND (r.next_notify<=$1 OR r.snooze_until<=$1)
-			ORDER BY least(r.next_notify, r.snooze_until) LIMIT 1 FOR UPDATE OF r SKIP LOCKED`, now).
-			Scan(append(r.dest(), &u.ID, &u.TelegramID, &u.TZ)...)
+			ORDER BY least(r.next_notify, r.snooze_until) LIMIT 1 FOR UPDATE OF r SKIP LOCKED`, now).Scan(&id)
 		if errors.Is(e, pgx.ErrNoRows) {
 			return nil
 		}
@@ -421,6 +430,10 @@ func (s *Store) NotifyOne(ctx context.Context, now time.Time, send func(User, Re
 			return e
 		}
 		found = true
+		if e = tx.QueryRow(ctx, `SELECT `+remCols+`, u.id, u.telegram_id, u.tz FROM reminders r JOIN users u ON u.id=r.user_id WHERE r.id=$1`, id).
+			Scan(append(r.dest(), &u.ID, &u.TelegramID, &u.TZ)...); e != nil {
+			return e
+		}
 		r.localize()
 		snoozed := r.SnoozeUntil != nil && !r.SnoozeUntil.After(now)
 		due := r.Due
