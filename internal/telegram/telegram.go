@@ -25,6 +25,7 @@ type (
 	User struct {
 		ID        int64  `json:"id"`
 		FirstName string `json:"first_name"`
+		Username  string `json:"username"`
 	}
 	Chat struct {
 		ID   int64  `json:"id"`
@@ -108,6 +109,11 @@ func (c *Client) call(ctx context.Context, method string, params, out any) error
 		return json.Unmarshal(r.Result, out)
 	}
 	return nil
+}
+
+func (c *Client) Me(ctx context.Context) (u User, err error) {
+	err = c.call(ctx, "getMe", struct{}{}, &u)
+	return
 }
 
 func (c *Client) Updates(ctx context.Context, offset int64) (u []Update, err error) {
