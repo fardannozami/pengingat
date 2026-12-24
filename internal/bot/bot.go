@@ -179,25 +179,22 @@ func (b *Bot) freeText(ctx context.Context, u store.User, text string) error {
 		b.say(ctx, u.TelegramID, aiError(err))
 		return nil
 	}
-	if len(res.Items) == 0 {
-		q := esc(res.Question)
-		if q == "" {
-			q = "Belum ketemu yang perlu diingatkan. Sebutkan apa dan kapan, misalnya: <i>servis AC 3 Maret jam 9</i>."
-		} else {
-			q += "\n\nKirim ulang lengkap dalam satu pesan, ya."
-		}
-		b.say(ctx, u.TelegramID, q)
+	if len(res.Items) == 0 && res.Question == "" {
+		b.say(ctx, u.TelegramID, "Belum ketemu yang perlu diingatkan. Sebutkan apa dan kapan, misalnya: <i>servis AC 3 Maret jam 9</i>.")
 		return nil
 	}
 	for _, it := range res.Items {
 		if it.Kind == ai.KindKM {
 			err = b.kmFor(ctx, u, it.Title, it.KM)
 		} else {
-			err = b.propose(ctx, u, it, "")
+			err = b.propose(ctx, u, it)
 		}
 		if err != nil {
 			return err
 		}
+	}
+	if res.Question != "" {
+		b.say(ctx, u.TelegramID, esc(res.Question)+"\n\nJawab dengan kalimat lengkap, misalnya: <i>pajak motor 5 Mei tiap tahun</i>.")
 	}
 	return nil
 }
@@ -227,16 +224,20 @@ func aiError(err error) string {
 }
 
 // propose menyimpan usulan dan meminta konfirmasi.
-func (b *Bot) propose(ctx context.Context, u store.User, it ai.Item, origin string) error {
+func (b *Bot) propose(ctx context.Context, u store.User, it ai.Item) error {
 	id, err := b.Store.AddDraft(ctx, u.ID, it)
 	if err != nil {
 		return err
 	}
+	return b.askDraft(ctx, u, id, it, "")
+}
+
+func (b *Bot) askDraft(ctx context.Context, u store.User, id int64, it ai.Item, origin string) error {
 	head := "Simpan ini?"
 	if origin != "" {
 		head = "Dari email <i>" + esc(origin) + "</i>. Simpan sebagai pengingat?"
 	}
-	_, err = b.TG.Send(ctx, u.TelegramID, head+"\n\n"+describe(it), []telegram.Button{
+	_, err := b.TG.Send(ctx, u.TelegramID, head+"\n\n"+describe(it), []telegram.Button{
 		{Text: "Simpan", Data: fmt.Sprintf("ok:%d", id)}, {Text: "Jangan simpan", Data: fmt.Sprintf("no:%d", id)}})
 	return err
 }

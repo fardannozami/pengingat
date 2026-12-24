@@ -66,6 +66,8 @@ CREATE TABLE IF NOT EXISTS drafts (
   user_id    bigint NOT NULL REFERENCES users ON DELETE CASCADE,
   item       jsonb NOT NULL,
   status     text NOT NULL DEFAULT 'open', -- open | saved | rejected
+  origin     text NOT NULL DEFAULT '',     -- subjek email asal
+  send_after timestamptz,                  -- NULL bila sudah terkirim ke pengguna
   created_at timestamptz NOT NULL DEFAULT now()
 );
 

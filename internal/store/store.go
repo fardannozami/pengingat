@@ -183,6 +183,52 @@ func (s *Store) AddDraft(ctx context.Context, userID int64, it ai.Item) (id int6
 	return
 }
 
+// EmailDone menutup email dan menyimpan usulannya sekaligus, jadi usulan tidak
+// hilang walau pengiriman ke Telegram gagal.
+func (s *Store) EmailDone(ctx context.Context, e Email, userID int64, items []ai.Item, now time.Time) error {
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		t, err := tx.Exec(ctx, `UPDATE emails SET status='done', body='', subject='' WHERE id=$1 AND status='queued'`, e.ID)
+		if err != nil || t.RowsAffected() == 0 {
+			return err
+		}
+		for _, it := range items {
+			if _, err := tx.Exec(ctx, `INSERT INTO drafts (user_id, item, origin, send_after) VALUES ($1,$2,$3,$4)`, userID, it, e.Subject, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// SendDraft mengirim satu usulan email yang belum sampai ke pengguna.
+func (s *Store) SendDraft(ctx context.Context, now time.Time, send func(u User, id int64, it ai.Item, origin string) error) (found bool, err error) {
+	var sendErr error
+	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		var u User
+		var id int64
+		var it ai.Item
+		var origin string
+		e := tx.QueryRow(ctx, `SELECT d.id, d.item, d.origin, u.id, u.telegram_id, u.tz FROM drafts d JOIN users u ON u.id=d.user_id
+			WHERE d.send_after<=$1 AND d.status='open' AND NOT u.blocked ORDER BY d.send_after, d.id LIMIT 1 FOR UPDATE OF d SKIP LOCKED`, now).
+			Scan(&id, &it, &origin, &u.ID, &u.TelegramID, &u.TZ)
+		if errors.Is(e, pgx.ErrNoRows) {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		found = true
+		var next *time.Time
+		if sendErr = send(u, id, it, origin); sendErr != nil {
+			t := now.Add(5 * time.Minute)
+			next = &t
+		}
+		_, e = tx.Exec(ctx, `UPDATE drafts SET send_after=$2 WHERE id=$1`, id, next)
+		return e
+	})
+	return found, errors.Join(err, sendErr)
+}
+
 // takeDraft menutup usulan sekali saja, jadi tombol yang ditekan dua kali aman.
 func takeDraft(ctx context.Context, tx pgx.Tx, userID, id int64, status string) (it ai.Item, err error) {
 	err = notFound(tx.QueryRow(ctx, `UPDATE drafts SET status=$3 WHERE id=$1 AND user_id=$2 AND status='open' RETURNING item`, id, userID, status).Scan(&it))
@@ -542,9 +588,11 @@ type Email struct {
 	ID            int64
 	Subject, Body string
 	Attempts      int
+	CreatedAt     time.Time
 }
 
-// QueueEmail mengabaikan email ganda dan menolak bila melewati batas harian.
+// QueueEmail mengabaikan email ganda, kecuali yang dulu gagal, dan menolak bila
+// melewati batas harian.
 func (s *Store) QueueEmail(ctx context.Context, userID int64, messageID, subject, body string) error {
 	var n int
 	if err := s.db.QueryRow(ctx, `SELECT count(*) FROM emails WHERE user_id=$1 AND created_at>now()-interval '1 day'`, userID).Scan(&n); err != nil {
@@ -553,7 +601,9 @@ func (s *Store) QueueEmail(ctx context.Context, userID int64, messageID, subject
 	if n >= maxEmailsPerDay {
 		return ErrLimit
 	}
-	_, err := s.db.Exec(ctx, `INSERT INTO emails (user_id,message_id,subject,body) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, userID, messageID, subject, body)
+	_, err := s.db.Exec(ctx, `INSERT INTO emails (user_id,message_id,subject,body) VALUES ($1,$2,$3,$4)
+		ON CONFLICT (user_id,message_id) DO UPDATE SET subject=excluded.subject, body=excluded.body, status='queued', attempts=0, run_after=now(), created_at=now()
+		WHERE emails.status='failed'`, userID, messageID, subject, body)
 	return err
 }
 
@@ -562,7 +612,7 @@ func (s *Store) LeaseEmail(ctx context.Context) (e Email, u User, err error) {
 	var uid int64
 	err = notFound(s.db.QueryRow(ctx, `UPDATE emails SET attempts=attempts+1, run_after=now()+interval '5 minutes' WHERE id=(
 		SELECT id FROM emails WHERE status='queued' AND run_after<=now() ORDER BY run_after LIMIT 1 FOR UPDATE SKIP LOCKED)
-		RETURNING id, user_id, subject, body, attempts`).Scan(&e.ID, &uid, &e.Subject, &e.Body, &e.Attempts))
+		RETURNING id, user_id, subject, body, attempts, created_at`).Scan(&e.ID, &uid, &e.Subject, &e.Body, &e.Attempts, &e.CreatedAt))
 	if err == nil {
 		u, err = s.User(ctx, uid)
 	}
@@ -575,6 +625,11 @@ func (s *Store) FinishEmail(ctx context.Context, id int64, status string) error 
 
 func (s *Store) RetryEmail(ctx context.Context, id int64, wait time.Duration) error {
 	return s.must(ctx, `UPDATE emails SET run_after=$2 WHERE id=$1`, id, time.Now().Add(wait))
+}
+
+// DeferEmail menunggu kuota AI pulih tanpa menghitungnya sebagai percobaan gagal.
+func (s *Store) DeferEmail(ctx context.Context, id int64) error {
+	return s.must(ctx, `UPDATE emails SET run_after=now()+interval '1 hour', attempts=attempts-1 WHERE id=$1`, id)
 }
 
 // ---- Sinkronisasi kalender ----

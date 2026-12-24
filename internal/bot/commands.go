@@ -96,7 +96,7 @@ func (b *Bot) addManual(ctx context.Context, u store.User, arg string) error {
 		clock = strings.TrimSpace(strings.ReplaceAll(clock, ".", ":"))
 		it := ai.Item{Kind: ai.KindReminder, Title: p[0], Date: d, Time: clock, Freq: f, Every: every}
 		if okDate && okRep && it.Normalize() == nil {
-			return b.propose(ctx, u, it, "")
+			return b.propose(ctx, u, it)
 		}
 	}
 	b.say(ctx, u.TelegramID, "Formatnya: judul | tanggal dan jam | pengulangan\n\n<code>/tambah Bayar listrik | 20-01-2027 | bulanan</code>\n<code>/tambah Perpanjang SIM | 12-03-2027 | 5 tahun</code>\n<code>/tambah Dokter gigi | 05-01-2027 10:00</code>")
@@ -114,7 +114,7 @@ func (b *Bot) addOil(ctx context.Context, u store.User, arg string) error {
 			ok = ok && ok2
 		}
 		if ok && it.Normalize() == nil {
-			return b.propose(ctx, u, it, "")
+			return b.propose(ctx, u, it)
 		}
 	}
 	b.say(ctx, u.TelegramID, "Formatnya: nama | KM saat ganti oli | jarak ganti oli\n\n<code>/oli Beat | 12000 | 2000</code>")
@@ -225,6 +225,16 @@ func (b *Bot) cmdGoogle(ctx context.Context, u store.User) error {
 		return nil
 	}
 	if len(u.GoogleToken) > 0 {
+		// Sekalian memeriksa apakah kalendernya terhapus; bila ya, dibuat dan diisi ulang.
+		tok, err := b.Box.Open(u.GoogleToken, label("google", u.ID))
+		if err == nil {
+			err = b.ConnectGoogle(ctx, u, tok)
+		}
+		if err != nil {
+			slog.Warn("periksa kalender", "user", u.ID, "err", err)
+			b.say(ctx, u.TelegramID, "Koneksi Google Calendar bermasalah. Coba lagi nanti, atau putuskan lalu hubungkan ulang.", []telegram.Button{{Text: "Putuskan", Data: "goff"}})
+			return nil
+		}
 		b.say(ctx, u.TelegramID, "Google Calendar terhubung. Pengingat disalin ke kalender <b>Pengingat</b>.", []telegram.Button{{Text: "Putuskan", Data: "goff"}})
 		return nil
 	}

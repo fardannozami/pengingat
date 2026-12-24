@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/fardannozami/pengingat/internal/ai"
@@ -51,6 +52,9 @@ func loop(ctx context.Context, name string, every time.Duration, step func(conte
 }
 
 func (b *Bot) checkBlocked(ctx context.Context, u store.User, err error) error {
+	if err != nil {
+		slog.Warn("pesan terjadwal gagal dikirim", "user", u.ID, "err", err)
+	}
 	if telegram.Blocked(err) {
 		if e := b.Store.SetBlocked(ctx, u.ID); e != nil {
 			slog.Error("tandai diblokir", "err", e)
@@ -77,7 +81,16 @@ func (b *Bot) CheckVehicle(ctx context.Context) (bool, error) {
 	})
 }
 
+func (b *Bot) sendDraft(ctx context.Context) (bool, error) {
+	return b.Store.SendDraft(ctx, b.Now(), func(u store.User, id int64, it ai.Item, origin string) error {
+		return b.checkBlocked(ctx, u, b.askDraft(ctx, u, id, it, origin))
+	})
+}
+
 func (b *Bot) ProcessEmail(ctx context.Context) (bool, error) {
+	if sent, err := b.sendDraft(ctx); sent || err != nil {
+		return sent, err
+	}
 	e, u, err := b.Store.LeaseEmail(ctx)
 	if errors.Is(err, store.ErrNotFound) {
 		return false, nil
@@ -87,29 +100,33 @@ func (b *Bot) ProcessEmail(ctx context.Context) (bool, error) {
 	}
 	key, ok := b.aiKey(u)
 	if !ok {
+		b.say(ctx, u.TelegramID, "Email <i>"+esc(e.Subject)+"</i> belum bisa dibaca karena API key belum terpasang. Pasang lewat /ai, lalu teruskan lagi emailnya.")
 		return true, b.Store.FinishEmail(ctx, e.ID, "failed")
 	}
 	res, err := b.AI.Extract(ctx, u.AIProvider, key, "Subjek: "+e.Subject+"\n\n"+e.Body, b.Now().In(u.Loc()), true)
 	switch {
-	case errors.Is(err, ai.ErrKey) || (err != nil && e.Attempts >= 5):
-		b.say(ctx, u.TelegramID, "Email <i>"+esc(e.Subject)+"</i> gagal dibaca. "+aiError(err))
+	case errors.Is(err, ai.ErrQuota) && time.Since(e.CreatedAt) < 48*time.Hour:
+		return true, b.Store.DeferEmail(ctx, e.ID)
+	case errors.Is(err, ai.ErrKey), errors.Is(err, ai.ErrQuota), err != nil && e.Attempts >= 5:
+		why := "Penyedia AI sedang bermasalah."
+		if errors.Is(err, ai.ErrKey) {
+			why = "API key Anda ditolak, pasang yang baru lewat /ai."
+		} else if errors.Is(err, ai.ErrQuota) {
+			why = "Kuota gratis AI Anda habis selama dua hari."
+		}
+		b.say(ctx, u.TelegramID, "Email <i>"+esc(e.Subject)+"</i> tidak terbaca. "+why+" Setelah itu, teruskan lagi emailnya.")
 		return true, b.Store.FinishEmail(ctx, e.ID, "failed")
-	case errors.Is(err, ai.ErrQuota):
-		return true, b.Store.RetryEmail(ctx, e.ID, time.Hour)
 	case err != nil:
 		slog.Warn("baca email", "err", err)
 		return true, b.Store.RetryEmail(ctx, e.ID, time.Duration(e.Attempts)*time.Minute)
 	}
-	// Ditandai selesai lebih dulu agar kegagalan kirim tidak menggandakan usulan.
-	if err := b.Store.FinishEmail(ctx, e.ID, "done"); err != nil {
+	items := slices.DeleteFunc(res.Items, func(it ai.Item) bool { return it.Kind != ai.KindReminder })
+	if err := b.Store.EmailDone(ctx, e, u.ID, items, b.Now()); err != nil {
 		return true, err
 	}
-	for _, it := range res.Items {
-		if it.Kind != ai.KindReminder {
-			continue
-		}
-		if err := b.propose(ctx, u, it, e.Subject); err != nil {
-			return true, b.checkBlocked(ctx, u, err)
+	for sent := true; sent; {
+		if sent, err = b.sendDraft(ctx); err != nil {
+			return true, err
 		}
 	}
 	return true, nil
